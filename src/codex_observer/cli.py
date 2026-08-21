@@ -36,6 +36,7 @@ from .queries import (
 from .render import fmt_ms, fmt_rate, fmt_ts, markdown_table, meta_envelope, table
 from .diagnostics import epoch_to_iso
 from .sources.logs import read_row_metadata, scan_logs
+from .sources.probe import probe_all_sources
 from .sources.rollout import RolloutScanner
 from .store import EventStore, StoreError
 from .watch import (
@@ -618,6 +619,47 @@ def cmd_status(args) -> int:
     return EXIT_OK
 
 
+# ---- V3-A: probe ----
+
+
+def cmd_probe(args) -> int:
+    """探测 V3 数据源（Skills/Plugins/Browser）。"""
+    cfg, store = _bootstrap(args)
+    result = probe_all_sources(
+        store=store,
+        custom_skills=cfg.sources_skills or None,
+        custom_plugins=cfg.sources_plugins or None,
+        custom_browser_events=cfg.sources_browser_events or None,
+    )
+    if args.json:
+        print(json.dumps(result.to_json(), ensure_ascii=False, indent=2))
+    else:
+        print(f"probe_id: {result.probe_id}")
+        print(f"probed_at: {result.reports[0].probed_at if result.reports else '-'}")
+        print()
+        for cat, label in (
+            ("skills", "Skills"),
+            ("plugins", "Plugins"),
+            ("browser_events", "Browser Events"),
+        ):
+            active = result.active_sources.get(cat)
+            print(f"{label}: active={active or '-'}")
+            for r in result.reports:
+                if r.category == cat:
+                    status_mark = {
+                        "active": "*",
+                        "available": "+",
+                        "missing": "-",
+                        "unreadable": "!",
+                    }.get(r.status, "?")
+                    print(
+                        f"  [{status_mark}] {r.path_category}: {r.status}"
+                        f" (manifests: {r.manifest_count})"
+                    )
+            print()
+    return EXIT_OK
+
+
 # ---- report ----
 
 
@@ -1125,6 +1167,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     add("status", cmd_status)
+
+    p = add("probe", cmd_probe, help="探测 V3 数据源（Skills/Plugins/Browser）")
+    p.add_argument("--json", action="store_true")
 
     p = add("analysis", cmd_analysis, help="个人任务、能力和失败链分析")
     p.add_argument("--json", action="store_true")
