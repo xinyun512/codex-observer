@@ -660,6 +660,103 @@ def cmd_probe(args) -> int:
     return EXIT_OK
 
 
+# ---- V3-B: capabilities ----
+
+
+def cmd_capabilities_inventory(args) -> int:
+    """能力清单查询。"""
+    cfg, store = _bootstrap(args)
+    rows = store.capability_list(
+        capability_type=args.type,
+        provider=args.provider,
+        usage_status=args.usage_status,
+        limit=args.limit,
+        offset=args.offset,
+    )
+    total = store.capability_count(
+        capability_type=args.type,
+        provider=args.provider,
+        usage_status=args.usage_status,
+    )
+    if args.json:
+        data = [
+            {
+                "id": r["id"],
+                "capability_type": r["capability_type"],
+                "name": r["name"],
+                "version": r["version"],
+                "provider": r["provider"],
+                "source_category": r["source_category"],
+                "usage_status": r["usage_status"],
+                "call_count": r["call_count"],
+                "last_seen_at": r["last_seen_at"],
+                "evidence_level": r["evidence_level"],
+            }
+            for r in rows
+        ]
+        print(json.dumps({
+            "meta": {"total": total, "limit": args.limit, "offset": args.offset},
+            "data": data,
+        }, ensure_ascii=False, indent=2))
+    else:
+        if not rows:
+            print("no capabilities found")
+            return EXIT_OK
+        print(f"capabilities: {total} total (showing {len(rows)})")
+        print()
+        header = ["type", "name", "version", "provider", "status", "calls", "evidence"]
+        table_rows = [
+            [
+                r["capability_type"],
+                r["name"],
+                r["version"] or "-",
+                r["provider"] or "-",
+                r["usage_status"],
+                str(r["call_count"]),
+                r["evidence_level"],
+            ]
+            for r in rows
+        ]
+        print(table(header, table_rows))
+    return EXIT_OK
+
+
+def cmd_capabilities_show(args) -> int:
+    """能力详情。"""
+    cfg, store = _bootstrap(args)
+    row = store.capability_get(args.capability_id)
+    if row is None:
+        _err(f"capability not found: {args.capability_id}")
+        return EXIT_FATAL
+    if args.json:
+        print(json.dumps({
+            "id": row["id"],
+            "capability_type": row["capability_type"],
+            "name": row["name"],
+            "version": row["version"],
+            "provider": row["provider"],
+            "source_category": row["source_category"],
+            "manifest_hash": row["manifest_hash"],
+            "installed_at": row["installed_at"],
+            "last_seen_at": row["last_seen_at"],
+            "usage_status": row["usage_status"],
+            "call_count": row["call_count"],
+            "evidence_level": row["evidence_level"],
+        }, ensure_ascii=False, indent=2))
+    else:
+        print(f"capability: {row['name']}")
+        print(f"  type: {row['capability_type']}")
+        print(f"  version: {row['version'] or '-'}")
+        print(f"  provider: {row['provider'] or '-'}")
+        print(f"  source: {row['source_category']}")
+        print(f"  usage_status: {row['usage_status']}")
+        print(f"  call_count: {row['call_count']}")
+        print(f"  evidence_level: {row['evidence_level']}")
+        print(f"  installed_at: {row['installed_at'] or '-'}")
+        print(f"  last_seen_at: {row['last_seen_at'] or '-'}")
+    return EXIT_OK
+
+
 # ---- report ----
 
 
@@ -1170,6 +1267,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("probe", cmd_probe, help="探测 V3 数据源（Skills/Plugins/Browser）")
     p.add_argument("--json", action="store_true")
+
+    p = add("capabilities", None, help="能力清单（Skills/Plugins）")
+    csub = p.add_subparsers(dest="sub", required=True)
+    ci = csub.add_parser("inventory", help="能力清单查询")
+    ci.add_argument("--type", choices=["skill", "plugin"], help="能力类型筛选")
+    ci.add_argument("--provider", help="provider 筛选")
+    ci.add_argument("--usage-status", choices=["observed", "installed_only", "unsupported"],
+                    help="使用状态筛选")
+    ci.add_argument("--limit", type=int, default=50)
+    ci.add_argument("--offset", type=int, default=0)
+    ci.add_argument("--json", action="store_true")
+    _add_config(ci)
+    ci.set_defaults(fn=cmd_capabilities_inventory)
+    cs = csub.add_parser("show", help="能力详情")
+    cs.add_argument("capability_id")
+    cs.add_argument("--json", action="store_true")
+    _add_config(cs)
+    cs.set_defaults(fn=cmd_capabilities_show)
 
     p = add("analysis", cmd_analysis, help="个人任务、能力和失败链分析")
     p.add_argument("--json", action="store_true")
