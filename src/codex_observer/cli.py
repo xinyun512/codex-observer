@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
+import re
 import sys
 
 from . import PARSER_VERSION, __version__
@@ -22,15 +24,25 @@ from .queries import (
     mcp_stats,
     project_list,
     project_show,
+    quality_report,
     report,
     resolve_project_ref,
     resolve_window,
     thread_show,
+    thread_trace,
     tool_stats,
 )
 from .render import fmt_ms, fmt_rate, fmt_ts, markdown_table, meta_envelope, table
+from .diagnostics import epoch_to_iso
+from .sources.logs import read_row_metadata, scan_logs
 from .sources.rollout import RolloutScanner
 from .store import EventStore, StoreError
+from .watch import (
+    MIN_INTERVAL,
+    WatchEngine,
+    render_banner,
+    render_summary,
+)
 
 EXIT_OK = 0
 EXIT_FATAL = 1
@@ -99,7 +111,40 @@ def _missing_mark(store_rows, source_dir: str | None) -> dict[str, bool]:
     }
 
 
+_SAFE_RAW_METADATA = re.compile(r"[^A-Za-z0-9_.:-]+")
+
+
+def _safe_raw_metadata(value: object, fallback: str = "-") -> str:
+    """将源日志元数据收缩为无路径、无正文的展示 token。"""
+    if value is None:
+        return fallback
+    text = str(value).replace("\\", "/").rsplit("/", 1)[-1]
+    text = _SAFE_RAW_METADATA.sub("", text)[:120]
+    return text or fallback
+
+
 # ---- scan ----
+
+
+def _print_rollout_stats(stats) -> None:
+    print(f"source: {stats.source_dir}")
+    print(
+        f"files: {stats.files_total} found, {stats.files_scanned} scanned"
+        f" ({stats.files_replaced} replaced)"
+    )
+    print(f"lines: {stats.lines_read}")
+    print(f"events: {stats.events_inserted} inserted, {stats.events_skipped} skipped")
+    print(f"parse errors: {stats.parse_errors}")
+
+
+def _print_logs_stats(stats) -> None:
+    note = f" ({stats.rescan_reason}，已从 0 重扫)" if stats.replaced else ""
+    print(f"logs: {stats.rows_read} rows read, {stats.rows_total} total{note}")
+    if stats.rows_skipped:
+        _err(f"warning: logs 源 {stats.rows_skipped} 行缺 ts/id，已跳过（不计入游标）")
+    levels = " ".join(f"{k}={v}" for k, v in sorted(stats.diag_level_counts.items()))
+    suffix = f" ({levels})" if levels else ""
+    print(f"diagnostics: {stats.diagnostics_inserted} inserted{suffix}")
 
 
 def cmd_scan(args) -> int:
@@ -108,34 +153,403 @@ def cmd_scan(args) -> int:
     if versions and any(v != PARSER_VERSION for v in versions) and not args.full:
         _err(
             f"库内 parser_version={versions} 与当前 {PARSER_VERSION} 不一致；"
-            "请使用 `scan --full` 重建（会删除全部 rollout 派生数据后全量重扫）"
+            "请使用 `scan --full` 重建（会删除全部派生数据后全量重扫）"
         )
         return EXIT_FATAL
-    source_dir, probed = cfg.probe_source_dirs()
-    if source_dir is None:
-        _err("数据源缺失，已探测：")
-        for p in probed:
-            _err(f"  - {p}")
-        _err("修复方式：确认 Codex 已产生归档会话，或在配置中设置 [sources].archived_sessions")
-        store.touch_last_scan()
-        return EXIT_WARN
 
-    scanner = RolloutScanner(store, ProjectResolver(cfg.projects))
-    stats = scanner.scan(source_dir, full=args.full)
-    print(f"source: {source_dir}")
+    want_rollout = args.source in ("all", "rollout")
+    want_logs = args.source in ("all", "logs")
+    rc = EXIT_OK
+    rollout_stats = None
+
+    def _run_selected() -> None:
+        nonlocal rc, rollout_stats
+        if want_rollout:
+            source_dir, probed = cfg.probe_source_dirs()
+            if source_dir is None:
+                _err("rollout 数据源缺失，已探测：")
+                for p in probed:
+                    _err(f"  - {p}")
+                _err("修复方式：确认 Codex 已产生归档会话，或在配置中设置 [sources].archived_sessions")
+                store.touch_last_scan()
+                rc = EXIT_WARN
+            else:
+                scanner = RolloutScanner(store, ProjectResolver(cfg.projects))
+                rollout_stats = scanner.scan(source_dir, full=args.full)
+                _print_rollout_stats(rollout_stats)
+        if want_logs:
+            logs_stats = scan_logs(store, cfg.logs_db, full=args.full)
+            if logs_stats.error:
+                _err(f"warning: logs 源不可用（{cfg.logs_db}: {logs_stats.error}），已跳过")
+                rc = EXIT_WARN
+            else:
+                _print_logs_stats(logs_stats)
+
+    if args.full and want_rollout and want_logs:
+        # --full 重建两个源：删除与全量重扫在同一事务内（PHASE-2-PLAN §5）
+        with store.atomic():
+            _run_selected()
+    else:
+        _run_selected()
+
+    if rollout_stats is not None:
+        for w in rollout_stats.warnings[:20]:
+            _err(f"warning: {w}")
+        if rollout_stats.parse_errors > 0:
+            _err("存在解析错误记录（events list 不受影响，可用 data list 查看）")
+            rc = EXIT_WARN
+        if rollout_stats.warnings:
+            rc = EXIT_WARN
+    return rc
+
+
+# ---- diagnostics（P2-B） ----
+
+
+def _diag_row_to_json(row: dict) -> dict:
+    """库行 -> schemas/diagnostic.schema.json 形态。"""
+    return {
+        "id": row["id"],
+        "diagnostic_kind": row["diagnostic_kind"],
+        "evidence_level": row["evidence_level"],
+        "status": row["status"],
+        "project_id": row["project_id"],
+        "project_name": row["project_name"],
+        "thread_id": row["thread_id"],
+        "turn_id": row["turn_id"],
+        "call_id": row["call_id"],
+        "related_event_id": row["related_event_id"],
+        "retry_of": row["retry_of"],
+        "diagnostic_code": row["diagnostic_code"],
+        "retry_index": row["retry_index"],
+        "candidate_count": row["candidate_count"],
+        "timestamp": row["timestamp"],
+        "timestamp_confidence": row["timestamp_confidence"],
+        "parser_version": row["parser_version"],
+        "raw_ref": json.loads(row["raw_ref"]),
+    }
+
+
+def _diag_meta_extra(store: EventStore) -> dict:
+    """PHASE-2-PLAN §4：JSON meta 标注证据等级与诊断计数。"""
+    return {
+        "source_versions": {"logs": PARSER_VERSION},
+        "evidence_level_counts": store.diagnostic_counts_by_level(),
+        "diagnostic_counts": store.diagnostic_counts_by_kind(),
+    }
+
+
+def cmd_diagnostics_list(args) -> int:
+    cfg, store = _bootstrap(args)
+    sql = "SELECT * FROM diagnostics"
+    cond, params = [], []
+    if args.kind:
+        cond.append("diagnostic_kind=?")
+        params.append(args.kind)
+    if args.level:
+        cond.append("evidence_level=?")
+        params.append(args.level)
+    if cond:
+        sql += " WHERE " + " AND ".join(cond)
+    sql += " ORDER BY timestamp, id LIMIT ?"
+    params.append(args.limit)
+    rows = store.query(sql, tuple(params))
+    if getattr(args, "json", False):
+        print(
+            meta_envelope(
+                [_diag_row_to_json(dict(r)) for r in rows],
+                range_label=None,
+                last_scan=store.last_scan(),
+                extra=_diag_meta_extra(store),
+            )
+        )
+        return EXIT_OK
+    if not rows:
+        print("无诊断记录。先运行 scan（需要 logs 源）。")
+        return EXIT_OK
+    print(table(
+        ["timestamp", "kind", "level", "code", "retry", "thread", "turn", "cand"],
+        [
+            [
+                fmt_ts(r["timestamp"]),
+                r["diagnostic_kind"],
+                r["evidence_level"],
+                r["diagnostic_code"] or "-",
+                "-" if r["retry_index"] is None else str(r["retry_index"]),
+                (r["thread_id"] or "-")[:8],
+                (r["turn_id"] or "-")[:8],
+                str(r["candidate_count"]),
+            ]
+            for r in rows
+        ],
+    ))
+    return EXIT_OK
+
+
+def cmd_diagnostics_show(args) -> int:
+    cfg, store = _bootstrap(args)
+    rows = store.query("SELECT * FROM diagnostics WHERE id=?", (args.diagnostic_id,))
+    if not rows:
+        _err(f"诊断不存在: {args.diagnostic_id}")
+        return EXIT_FATAL
+    row = dict(rows[0])
+    data = _diag_row_to_json(row)
+    if getattr(args, "json", False):
+        print(
+            meta_envelope(
+                data, range_label=None, last_scan=store.last_scan(),
+                extra=_diag_meta_extra(store),
+            )
+        )
+        return EXIT_OK
+    for key, value in data.items():
+        print(f"{key}: {value}")
+    # 正文永不输出（PHASE-2-PLAN §4）：raw_ref 只含表与行号
+    return EXIT_OK
+
+
+# ---- thread trace / quality / raw（P2-C） ----
+
+
+def cmd_thread_trace(args) -> int:
+    cfg, store = _bootstrap(args)
+    try:
+        data = thread_trace(store, args.thread_id, turn_ref=args.turn)
+    except LookupError as exc:
+        _err(str(exc))
+        return EXIT_FATAL
+    if data is None:
+        _err(f"未找到会话: {args.thread_id}")
+        return EXIT_FATAL
+    if getattr(args, "json", False):
+        print(
+            meta_envelope(
+                data, range_label=None, last_scan=store.last_scan(),
+                extra=_diag_meta_extra(store),
+            )
+        )
+        return EXIT_OK
+    s = data["summary"]
+    print(f"thread: {data['thread_id']}")
+    if data["turn_id"]:
+        print(f"turn: {data['turn_id']}")
+    levels = " ".join(f"{k}={v}" for k, v in sorted(s["evidence_level_counts"].items()))
     print(
-        f"files: {stats.files_total} found, {stats.files_scanned} scanned"
-        f" ({stats.files_replaced} replaced)"
+        f"events: {s['events']}  diagnostics: {s['diagnostics']}"
+        + (f" ({levels})" if levels else "")
     )
-    print(f"lines: {stats.lines_read}")
-    print(f"events: {stats.events_inserted} inserted, {stats.events_skipped} skipped")
-    print(f"parse errors: {stats.parse_errors}")
-    for w in stats.warnings[:20]:
-        _err(f"warning: {w}")
-    if stats.parse_errors > 0:
-        _err("存在解析错误记录（events list 不受影响，可用 data list 查看）")
-        return EXIT_WARN
-    return EXIT_WARN if stats.warnings else EXIT_OK
+    print(f"dangling: {s['dangling_tool_calls']} tool calls, {s['dangling_turns']} turns")
+    # PHASE-2-PLAN §4：不声称是 Codex 内部完整 trace
+    print("note: 由已存事件与诊断投影构建，非 Codex 内部完整 trace")
+    print()
+    rows = [
+        [
+            fmt_ts(e["timestamp"]),
+            "event" if e["entry_type"] == "event" else "diag",
+            e["name"],
+            e["status"],
+            e["detail"],
+            fmt_ms(e["duration_ms"]) if e["duration_ms"] is not None else "",
+            e["raw_ref"],
+        ]
+        for e in data["entries"]
+    ]
+    print(table(["time", "entry", "name", "status/level", "detail", "dur", "raw_ref"], rows))
+    return EXIT_OK
+
+
+def _quality_text(data: dict) -> str:
+    lines = ["codex-observer quality report", ""]
+    for name, src in data["sources"].items():
+        line = f"  {name}: {src['status']}"
+        if src.get("path"):
+            line += f" ({src['path']})"
+        if name == "rollout" and src["status"] == "ok":
+            line += f" files={src['files_on_disk']} tracked={src['files_tracked']}"
+        if name == "logs" and src.get("rows_total") is not None:
+            line += (
+                f" rows_read={src['rows_read']}/{src['rows_total']}"
+                f" lag={src['cursor_lag_rows']}"
+            )
+            if src.get("cursor_ts"):
+                line += f" cursor={fmt_ts(src['cursor_ts'])}"
+        lines.append(line)
+    pe = data["parse_errors"]
+    kinds = " ".join(f"{k}={v}" for k, v in pe["by_kind"].items())
+    lines.append(f"parse errors: {pe['total']}" + (f" ({kinds})" if kinds else ""))
+    d = data["dangling"]
+    lines.append(f"dangling: {d['total']} (tool_calls={d['tool_calls']}, turns={d['turns']})")
+    dg = data["diagnostics"]
+    levels = " ".join(f"{k}={v}" for k, v in sorted(dg["by_level"].items()))
+    ratio = fmt_rate(dg["unlinked_ratio"])
+    lines.append(
+        f"diagnostics: {dg['total']}" + (f" ({levels})" if levels else "")
+        + f" unlinked={ratio}"
+    )
+    lc = data["low_confidence_timestamps"]
+    lines.append(f"low-confidence timestamps: events={lc['events']}, diagnostics={lc['diagnostics']}")
+    return "\n".join(lines)
+
+
+def _quality_markdown(data: dict) -> str:
+    lines = ["# codex-observer quality report", "", "## Sources", ""]
+    for name, src in data["sources"].items():
+        lines.append(f"- **{name}**: `{src['status']}` path=`{src.get('path') or '-'}`")
+        if name == "rollout" and src["status"] == "ok":
+            lines.append(f"  - files on disk: {src['files_on_disk']}, tracked: {src['files_tracked']}")
+        if name == "logs" and src.get("rows_total") is not None:
+            lines.append(
+                f"  - rows read: {src['rows_read']}/{src['rows_total']},"
+                f" cursor lag: {src['cursor_lag_rows']}, cursor ts: `{src.get('cursor_ts') or '-'}`"
+            )
+    pe = data["parse_errors"]
+    d = data["dangling"]
+    dg = data["diagnostics"]
+    lc = data["low_confidence_timestamps"]
+    lines += [
+        "",
+        "## Metrics",
+        "",
+        markdown_table(
+            ["metric", "value"],
+            [
+                ["parse errors", str(pe["total"])],
+                ["dangling (tool/turn/total)", f"{d['tool_calls']}/{d['turns']}/{d['total']}"],
+                ["diagnostics total", str(dg["total"])],
+                ["diagnostics by level", " ".join(
+                    f"{k}={v}" for k, v in sorted(dg["by_level"].items())) or "-"],
+                ["unlinked ratio", fmt_rate(dg["unlinked_ratio"])],
+                ["low-confidence ts (events/diagnostics)", f"{lc['events']}/{lc['diagnostics']}"],
+            ],
+        ),
+    ]
+    return "\n".join(lines)
+
+
+def cmd_quality_report(args) -> int:
+    cfg, store = _bootstrap(args)
+    source_dir, _ = cfg.probe_source_dirs()
+    data = quality_report(store, rollout_dir=source_dir, logs_db=cfg.logs_db)
+    if getattr(args, "json", False):
+        print(
+            meta_envelope(
+                data, range_label=None, last_scan=store.last_scan(),
+                extra=_diag_meta_extra(store),
+            )
+        )
+    elif getattr(args, "markdown", False):
+        print(_quality_markdown(data))
+    else:
+        print(_quality_text(data))
+    return EXIT_OK
+
+
+def cmd_raw_show(args) -> int:
+    """定位 rollout 行或 logs.id 的元数据；正文绝不从库中复制（PHASE-2-PLAN §4）。"""
+    cfg, store = _bootstrap(args)
+    source = "logs_2" if args.source == "logs" else args.source
+    if source == "rollout":
+        file, sep, line_s = args.ref.rpartition(":")
+        if not sep or not file or not line_s.isdigit():
+            _err("rollout REF 格式: <文件名>:<行号>（如 rollout-xxx.jsonl:12）")
+            return EXIT_FATAL
+        events = store.query(
+            "SELECT * FROM events WHERE raw_file=? AND raw_line=? ORDER BY timestamp, id",
+            (file, int(line_s)),
+        )
+        errors = store.query(
+            "SELECT kind, reason FROM parse_errors WHERE raw_file=? AND raw_line=? ORDER BY id",
+            (file, int(line_s)),
+        )
+        if not events and not errors:
+            _err(f"未找到派生记录: {args.ref}（该行不产生事件，或尚未 scan）")
+            return EXIT_FATAL
+        print("source: rollout")
+        print(f"ref: {file}:{line_s}")
+        source_dir, _ = cfg.probe_source_dirs()
+        missing = source_dir is None or not os.path.exists(os.path.join(source_dir, file))
+        print(f"source file: {'missing' if missing else 'present'}（正文绝不输出）")
+        for r in events:
+            print(
+                f"event: {r['id']} {fmt_ts(r['timestamp'])} {r['event_type']}"
+                f" status={r['status']} turn={r['turn_id'] or '-'} call={r['call_id'] or '-'}"
+            )
+        for r in errors:
+            print(f"{r['kind']}: {r['reason']}")
+        return EXIT_OK
+    if not args.ref.isdigit():
+        _err("logs_2 REF 格式: <行 id>（如 12345）")
+        return EXIT_FATAL
+    row_id = int(args.ref)
+    if not os.path.isfile(cfg.logs_db):
+        _err(f"logs 源不可用: {cfg.logs_db}")
+        return EXIT_FATAL
+    meta = read_row_metadata(cfg.logs_db, row_id)
+    if meta is None:
+        _err(f"logs.id={row_id} 不存在")
+        return EXIT_FATAL
+    diags = store.query(
+        "SELECT id, diagnostic_kind, evidence_level, diagnostic_code FROM diagnostics"
+        " WHERE raw_source='logs_2' AND json_extract(raw_ref, '$.row_id')=? ORDER BY id",
+        (row_id,),
+    )
+    print(f"source: logs_2 ({os.path.basename(cfg.logs_db)})")
+    print(f"row_id: {row_id}")
+    print(f"timestamp: {epoch_to_iso(meta['ts'], meta['ts_nanos'] or 0)}")
+    print(f"level: {meta['level'] or '-'}")
+    print(f"target: {meta['target'] or '-'}")
+    print(f"module: {_safe_raw_metadata(meta['module_path'])}")
+    print(f"location: {_safe_raw_metadata(meta['file'], '?')}:{meta['line'] or 0}")
+    print(f"diagnostics on this row: {len(diags)}")
+    for d in diags:
+        print(
+            f"  {d['id']} {d['diagnostic_kind']} {d['evidence_level']}"
+            f" {d['diagnostic_code'] or '-'}"
+        )
+    print("note: 正文永不从库中复制（PHASE-2-PLAN §4）")
+    return EXIT_OK
+
+
+# ---- watch（P3-A） ----
+
+
+def cmd_watch(args) -> int:
+    """PHASE-3-PLAN §3：轮询增量扫描 + 新诊断滚动；tail -f 语义不回放历史。"""
+    cfg, store = _bootstrap(args)
+    versions = store.stored_parser_versions()
+    if versions and any(v != PARSER_VERSION for v in versions):
+        _err(
+            f"库内 parser_version={versions} 与当前 {PARSER_VERSION} 不一致；"
+            "请先 `scan --full` 重建（watch 不支持 --full）"
+        )
+        return EXIT_FATAL
+    try:
+        interval = float(args.interval)
+        if interval < MIN_INTERVAL:
+            raise ValueError
+    except (TypeError, ValueError):
+        _err(f"--interval 需为 ≥{MIN_INTERVAL} 的秒数（got {args.interval}）")
+        return EXIT_FATAL
+    source_dir, _ = cfg.probe_source_dirs()
+    color = (
+        sys.stdout.isatty()
+        and not args.no_color
+        and not os.environ.get("NO_COLOR")
+    )
+    engine = WatchEngine(
+        store,
+        cfg,
+        interval=interval,
+        source=args.source,
+        include_events=args.events,
+        source_dir=source_dir,
+        color=color,
+    )
+    print(render_banner(args.source, interval, want_logs=engine.want_logs), flush=True)
+    engine.run()  # KeyboardInterrupt 在引擎内捕获，干净返回
+    print()
+    print(render_summary(engine), flush=True)
+    return EXIT_OK
 
 
 # ---- status ----
@@ -153,6 +567,18 @@ def cmd_status(args) -> int:
     print(f"source: {source_dir or 'MISSING (probed: ' + ', '.join(probed) + ')'}")
     print(f"timezone: {cfg.timezone}")
     print(f"files tracked: {store.count('scan_cursors')}")
+    logs_exists = os.path.isfile(cfg.logs_db)
+    print(f"logs source: {cfg.logs_db}{'' if logs_exists else ' (missing)'}")
+    logs_cur = store.get_source_cursor("logs")
+    if logs_cur is not None:
+        print(
+            f"  logs rows read: {logs_cur['rows_read']}"
+            f" (cursor ts={logs_cur['last_ts']}, nanos={logs_cur['last_ts_nanos']},"
+            f" id={logs_cur['last_row_id']})"
+        )
+    else:
+        print("  logs rows read: 0 (not scanned)")
+    print(f"diagnostics: {store.count('diagnostics')}")
     print(f"events: {store.count('events')}")
     for et, n in sorted(counts.items()):
         print(f"  {et}: {n}")
@@ -380,6 +806,9 @@ def cmd_thread_show(args) -> int:
     print(f"turns: {len(turns)} ({n_cancelled} cancelled, {n_dangling} dangling)")
     print(f"tool calls: {data['tool_completed']} completed, {data['tool_dangling']} dangling")
     print(f"mcp calls: {data['mcp_total']} ({data['mcp_failed']} failed)")
+    dsum = data["diagnostics"]  # PHASE-2-PLAN §4：时间线中增加诊断摘要
+    levels = " ".join(f"{k}={v}" for k, v in sorted(dsum["by_level"].items()))
+    print(f"diagnostics: {dsum['total']}" + (f" ({levels})" if levels else ""))
     print()
     rows = []
     for r in data["timeline"]:
@@ -557,10 +986,12 @@ def cmd_data_list(args) -> int:
             ["events", str(store.count("events"))],
             ["parse_errors", str(store.count("parse_errors"))],
             ["scan_cursors", str(store.count("scan_cursors"))],
+            ["diagnostics", str(store.count("diagnostics"))],
+            ["source_cursors", str(store.count("source_cursors"))],
         ],
     ))
     print(f"event range: {fmt_ts(first)} .. {fmt_ts(last)}")
-    print("sources: rollout jsonl only (MVP)")
+    print("sources: rollout jsonl + logs_2 sqlite")
     return EXIT_OK
 
 
@@ -573,7 +1004,7 @@ def cmd_data_delete(args) -> int:
             _err(str(exc))
             return EXIT_FATAL
         n = store.delete_project(pid)
-        print(f"deleted {n} events (project {pid})")
+        print(f"deleted {n} records (project {pid})")
         return EXIT_OK
     if args.before:
         try:
@@ -616,7 +1047,24 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--config", help="配置文件路径（默认 ~/.config/codex-observer/config.toml）")
 
     p = add("scan", cmd_scan)
-    p.add_argument("--full", action="store_true", help="删除全部 rollout 派生数据后全量重建")
+    p.add_argument("--full", action="store_true", help="删除全部派生数据后全量重建")
+    p.add_argument(
+        "--source",
+        choices=["all", "rollout", "logs"],
+        default="all",
+        help="数据源：all(默认) / rollout(会话 JSONL) / logs(logs_2.sqlite)",
+    )
+
+    p = add("watch", cmd_watch, help="轮询增量扫描并滚动新诊断（Ctrl-C 退出）")
+    p.add_argument("--interval", type=float, default=2.0, help="轮询间隔秒（默认 2.0，下限 0.5）")
+    p.add_argument(
+        "--source",
+        choices=["all", "rollout", "logs"],
+        default="all",
+        help="数据源：all(默认) / rollout / logs",
+    )
+    p.add_argument("--events", action="store_true", help="同时滚动新失败事件")
+    p.add_argument("--no-color", action="store_true", help="关闭 ANSI 着色（另尊重 NO_COLOR）")
 
     add("status", cmd_status)
 
@@ -645,6 +1093,12 @@ def build_parser() -> argparse.ArgumentParser:
     ts.add_argument("--json", action="store_true")
     _add_config(ts)
     ts.set_defaults(fn=cmd_thread_show)
+    tt = tsub.add_parser("trace", help="事件+诊断合并时间线（非 Codex 内部完整 trace）")
+    tt.add_argument("thread_id")
+    tt.add_argument("--turn", help="只看该回合（支持前缀）")
+    tt.add_argument("--json", action="store_true")
+    _add_config(tt)
+    tt.set_defaults(fn=cmd_thread_trace)
 
     for name, fn in (("mcp", cmd_mcp_stats), ("tool", cmd_tool_stats)):
         p = add(name, None)
@@ -666,6 +1120,38 @@ def build_parser() -> argparse.ArgumentParser:
     _window_args(el)
     _add_config(el)
     el.set_defaults(fn=cmd_events_list)
+
+    p = add("diagnostics", None)
+    dgsub = p.add_subparsers(dest="sub", required=True)
+    dgl = dgsub.add_parser("list")
+    dgl.add_argument("--kind", help="诊断类型过滤（retry_observed/router_error/...）")
+    dgl.add_argument("--level", choices=["direct", "inferred", "unlinked"], help="证据等级过滤")
+    dgl.add_argument("--limit", type=int, default=100)
+    dgl.add_argument("--json", action="store_true")
+    _add_config(dgl)
+    dgl.set_defaults(fn=cmd_diagnostics_list)
+    dgs = dgsub.add_parser("show")
+    dgs.add_argument("diagnostic_id")
+    dgs.add_argument("--json", action="store_true")
+    _add_config(dgs)
+    dgs.set_defaults(fn=cmd_diagnostics_show)
+
+    p = add("quality", None)
+    qsub = p.add_subparsers(dest="sub", required=True)
+    qr = qsub.add_parser("report", help="源健康/游标延迟/parse error/dangling/未关联诊断")
+    qg = qr.add_mutually_exclusive_group()
+    qg.add_argument("--json", action="store_true")
+    qg.add_argument("--markdown", action="store_true")
+    _add_config(qr)
+    qr.set_defaults(fn=cmd_quality_report)
+
+    p = add("raw", None)
+    rsub = p.add_subparsers(dest="sub", required=True)
+    rs = rsub.add_parser("show", help="定位原始行的脱敏元数据（正文绝不输出）")
+    rs.add_argument("source", choices=["rollout", "logs_2", "logs"])
+    rs.add_argument("ref", help="rollout 用 <文件名>:<行号>；logs_2 用行 id")
+    _add_config(rs)
+    rs.set_defaults(fn=cmd_raw_show)
 
     p = add("export", cmd_export)
     p.add_argument("--format", choices=["json", "csv", "markdown"], required=True)

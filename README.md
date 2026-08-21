@@ -27,6 +27,7 @@
 - **独立 SQLite 事件库**；`scan --full` 在同一事务内删除并重建，崩溃可回滚
 - **项目归属**：按 Git 根归并同仓库会话，`project_id = sha256(git_root)[:16]`，稳定且不含路径
 - **统计口径清晰**：工具完成率、MCP 成功率、耗时 P50/P95/avg/max、dangling（未配对调用）单列计数
+- **重试/失败诊断**：只读接入 `logs_2.sqlite`，证据分 direct/inferred/unlinked 三级；`thread trace` 合并事件与诊断时间线，`quality report` 给出数据质量画像
 - **输出友好**：终端表格、JSON（带 meta 包裹）、Markdown、CSV；任一事件可用 `raw_ref` 回溯到 `文件名:行号`
 - **零第三方依赖**，Python ≥ 3.11，断网可完整运行
 - **隐私优先**：提示词、代码、工具入参/出参等内容黑名单字段绝不落库；数据库与游标快照均不含绝对路径；全程本地，无网络请求
@@ -60,7 +61,7 @@ codex-observer events list --failed  # 只看失败事件
 $ codex-observer report --today
 codex-observer report
 range: 2026-08-20T16:00:00.000Z .. 2026-08-21T16:00:00.000Z (tz=Asia/Shanghai)
-last_scan: 2026-08-21T01:56:23.868Z  parser_version: 0.3.0
+last_scan: 2026-08-21T01:56:23.868Z  parser_version: 0.4.0
 
 sessions: 3  threads: 3
 turns: 12 started, 12 finished (1 cancelled, 0 dangling)
@@ -80,10 +81,15 @@ apply_patch  custom    12         0         100.0%      98ms   371ms
 | 命令 | 说明 |
 |---|---|
 | `scan [--full]` | 增量扫描；`--full` 原子重建 |
+| `watch [--interval SEC]` | 轮询增量扫描并滚动新诊断（tail -f 语义，Ctrl-C 退出） |
 | `status` | 数据库、版本、数据源状态 |
 | `report --today \| --since ISO [--until ISO]` | 窗口总览（`--json` / `--markdown`） |
 | `project list` / `project show P` | 项目维度（P 支持 id 前缀或展示名） |
 | `thread show THREAD_ID` | 会话时间线与 raw_ref 回溯 |
+| `thread trace THREAD_ID [--turn T]` | 事件+诊断合并时间线（dangling/诊断挂点标注） |
+| `diagnostics list` / `diagnostics show ID` | 诊断投影（按 kind/证据等级过滤） |
+| `quality report` | 数据质量画像（源健康/游标延迟/未关联比例） |
+| `raw show SOURCE REF` | 脱敏元数据回溯（正文永不输出） |
 | `tool stats` / `mcp stats` | 工具 / MCP 统计（可按窗口、项目过滤） |
 | `events list [--type T] [--failed]` | 事件明细 |
 | `export --format json\|csv\|markdown` | 导出事件 |
@@ -101,6 +107,7 @@ database = "~/.local/share/codex-observer/observer.sqlite"
 
 [sources]
 archived_sessions = "~/.codex/archived_sessions"
+# logs_db = "~/.codex/logs_2.sqlite"   # Phase 2 诊断源（只读接入）
 
 [projects]
 # 手工映射优先于 Git 根探测：路径前缀 → 展示名
@@ -122,14 +129,16 @@ archived_sessions = "~/.codex/archived_sessions"
 PYTHONPATH=src python3.11 -m unittest discover -s tests -t . -v
 ```
 
-测试以代码合成脱敏 fixture（F1-F9），覆盖增量幂等、同名替换、原子重建、隐私断言、性能锚点（83k 行全量 < 60s）等 28 项验收回归。
+测试以代码合成脱敏 fixture（F1-F9 rollout + 合成 logs 库），共 102 项验收回归：一期 28 项（增量幂等、同名替换、原子重建、隐私断言、性能锚点 83k 行全量 < 60s）+ 二期 60 项（只读适配器、三元组游标重扫、诊断证据等级与关联、trace/quality/raw show、输出快照稳定性）+ 三期 14 项（watch 轮询、失败重试、重扫积压抑制和隐私输出）。
 
 ```text
 src/codex_observer/
 ├── sources/rollout.py   # JSONL 增量适配器与规范化映射
+├── sources/logs.py      # logs_2.sqlite 只读适配器（三元组游标）
+├── diagnostics.py       # 诊断规则引擎（证据等级与关联）
 ├── store.py             # SQLite 事件库、游标、原子事务
 ├── attribution.py       # 项目归属链（手工映射 → Git 根 → unknown）
-├── queries.py           # 派生查询（统计、dangling、时间线）
+├── queries.py           # 派生查询（统计、dangling、时间线、trace、quality）
 ├── render.py / cli.py   # 输出渲染与命令行
 └── model.py / config.py # 事件模型与配置
 ```
@@ -138,12 +147,12 @@ src/codex_observer/
 
 - [MVP 规格（实现契约）](docs/MVP-SPEC.md) · [数据源验证报告](docs/DATA-SOURCES.md) · [事件模型](docs/EVENT-MODEL.md)
 - [产品需求](docs/PRD.md) · [系统架构](docs/ARCHITECTURE.md) · [CLI 设计](docs/CLI.md)
-- [隐私与安全](docs/PRIVACY.md) · [开发路线](docs/ROADMAP.md) · [MVP 验收清单](docs/ACCEPTANCE.md)
+- [隐私与安全](docs/PRIVACY.md) · [开发路线](docs/ROADMAP.md) · [Phase 2 计划](docs/PHASE-2-PLAN.md) · [MVP 验收清单](docs/ACCEPTANCE.md)
 - [事件 JSON Schema](schemas/event.schema.json)
 
 ### 状态与非目标
 
-Phase 1（JSONL MVP）已完成并封版。规划中：Phase 2 接入 `logs_2.sqlite`（重试 / MCP 连接生命周期）与实时 watch；Phase 3 Web UI。
+Phase 1（JSONL MVP）已完成并封版。Phase 2 已封版：P2-A——`logs_2.sqlite` 只读适配器（`mode=ro&immutable=1`）、三元组增量游标、`scan --source`、诊断表与 raw_ref sqlite 分支（解析版本 0.4.0）；P2-B 已落地——重试/失败/超时/router 诊断规则与 `diagnostics list/show`，证据分 direct/inferred/unlinked 三级，关联失败不阻塞扫描、unlinked 不伪造归属；P2-C——`thread trace`（事件+诊断合并时间线，标注 dangling 与诊断挂点）、`quality report`（源健康/游标延迟/未关联比例）、`raw show`（仅输出无路径的脱敏元数据，正文永不输出）；P2-D 验收——真实库（588MB/84,734 行）双源全量 5.4s、增量 0.05s 幂等、源库零写入（详见 [DATA-SOURCES §9](docs/DATA-SOURCES.md)）。Phase 3 已封版——`watch` 轮询模式（stat 探测先行、新诊断终端滚动、源替换积压抑制、源暂不可读时即使指纹未变化也会重试、Ctrl-C 干净退出；真实源 10 分钟 soak：空转 tick 约 2ms、内存无增长、源库零写入，详见 [Phase 3 计划](docs/PHASE-3-PLAN.md) 与 [DATA-SOURCES §10](docs/DATA-SOURCES.md)）；本地 Web UI 留在 Phase 4（技术方向已锁定：stdlib 单页 + 浏览器轮询）。
 
 MVP 不做：自动点击“继续”、重试 Codex 会话、修改 Codex 数据库、云端上传、团队权限与计费。
 
@@ -165,6 +174,7 @@ It answers **what was called, when, whether it failed, which project it belongs 
 - **Standalone SQLite event store**; `scan --full` deletes and rebuilds in a single transaction (crash-safe)
 - **Project attribution**: sessions merged by Git root; `project_id = sha256(git_root)[:16]` — stable, path-free
 - **Clear metrics**: tool completion rate, MCP success rate, P50/P95/avg/max durations, dangling (unpaired) calls counted separately
+- **Retry/failure diagnostics**: read-only intake of `logs_2.sqlite` with evidence graded direct/inferred/unlinked; `thread trace` merges events and diagnostics into one timeline; `quality report` profiles data quality
 - **Friendly output**: terminal tables, JSON (meta-wrapped), Markdown, CSV; every event traceable via `raw_ref` (`file:line`)
 - **Zero third-party dependencies**, Python ≥ 3.11, fully offline
 - **Privacy-first**: prompt/code/tool payload fields are never persisted; no absolute paths anywhere (including scan cursor snapshots); local only, no network calls
@@ -188,6 +198,9 @@ codex-observer report --today        # today's overview
 codex-observer tool stats --today    # tool stats (completion / latency)
 codex-observer mcp stats --today     # MCP server/tool stats (success rate / error classes)
 codex-observer thread show <id>      # session timeline (id prefix supported)
+codex-observer thread trace <id>     # merged event+diagnostic timeline
+codex-observer diagnostics list      # diagnostic projections (filter by kind/level)
+codex-observer quality report        # data-quality profile (source health / cursor lag)
 codex-observer events list --failed  # failures only
 ```
 
@@ -212,11 +225,11 @@ Core design constraint — see [docs/PRIVACY.md](docs/PRIVACY.md) (Chinese):
 PYTHONPATH=src python3.11 -m unittest discover -s tests -t . -v
 ```
 
-28 acceptance tests with code-generated, sanitized fixtures (F1-F9): incremental idempotency, file replacement, atomic rebuild, privacy assertions, and a performance anchor (83k-line full scan < 60s).
+102 acceptance tests with code-generated, sanitized fixtures (F1-F9 rollouts plus a synthetic logs DB): Phase 1 covers incremental idempotency, file replacement, atomic rebuild, privacy assertions, and a performance anchor (83k-line full scan < 60s); Phase 2 adds the read-only adapter, triple-cursor rescans, diagnostic evidence levels and correlation, trace/quality/raw show, and output snapshot stability; Phase 3 covers watch polling, retry after unchanged-source failures, backlog suppression, and private output.
 
 ### Status & non-goals
 
-Phase 1 (JSONL MVP) is complete. Planned: Phase 2 — `logs_2.sqlite` (retries / MCP connection lifecycle) and live watch; Phase 3 — Web UI.
+Phase 1 (JSONL MVP) is complete. Phase 2 is complete: P2-A — a read-only `logs_2.sqlite` adapter (`mode=ro&immutable=1`), a stable triple cursor, `scan --source`, the diagnostics table, and the sqlite `raw_ref` branch (parser version 0.4.0). P2-B has landed — retry/failure/timeout/router diagnostic rules with `diagnostics list/show`, evidence graded direct/inferred/unlinked, failed correlation never blocks scanning, and unlinked rows never fake attribution. P2-C — `thread trace` (merged event+diagnostic timeline with dangling marks and diagnostic anchors), `quality report` (source health / cursor lag / unlinked ratio), and `raw show` (path-free redacted metadata only; body text is never printed). P2-D acceptance is complete — on the real 588MB / 84,734-row store, a two-source full scan takes 5.4s, incremental rescan 0.05s and idempotent, with zero writes to the source (see [DATA-SOURCES §9](docs/DATA-SOURCES.md)). Phase 3 is complete — a `watch` polling mode (stat-first probing, live terminal scrolling of new diagnostics, retry after unchanged-source failures, backlog suppression on source replacement, clean Ctrl-C exit; 10-minute soak on the real store: ~2ms idle ticks, flat memory, zero writes to the source; see the [Phase 3 plan](docs/PHASE-3-PLAN.md) and [DATA-SOURCES §10](docs/DATA-SOURCES.md)). The local Web UI remains Phase 4 (direction locked: stdlib single-page + browser polling).
 
 Non-goals: auto-clicking "continue", retrying Codex sessions, modifying Codex databases, cloud upload, team permissions, billing.
 

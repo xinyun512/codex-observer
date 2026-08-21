@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import uuid as uuid_mod
 from pathlib import Path
 
@@ -119,7 +120,7 @@ def session_meta(minute: int, cwd: str) -> dict:
 
 
 class Env:
-    """独立临时环境：sessions 源目录、git 根、config.toml、observer db。"""
+    """独立临时环境：sessions 源目录、logs_2.sqlite、git 根、config.toml、observer db。"""
 
     def __init__(self, root: Path):
         self.root = root
@@ -127,9 +128,12 @@ class Env:
         self.sessions.mkdir(parents=True, exist_ok=True)
         self.db = root / "observer.sqlite"
         self.config = root / "config.toml"
+        self.logs_db = root / "logs_2.sqlite"
 
     @classmethod
-    def create(cls, root: Path, projects: dict[str, str] | None = None) -> "Env":
+    def create(
+        cls, root: Path, projects: dict[str, str] | None = None, logs: bool = True
+    ) -> "Env":
         env = cls(root)
         lines = [
             'timezone = "UTC"',
@@ -137,12 +141,15 @@ class Env:
             "",
             "[sources]",
             f'archived_sessions = "{env.sessions}"',
+            f'logs_db = "{env.logs_db}"',
             "",
             "[projects]",
         ]
         for path, name in (projects or {}).items():
             lines.append(f'"{path}" = "{name}"')
         env.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if logs:
+            write_logs_db(env.logs_db, [])  # 空表：源可用但无数据
         return env
 
     def make_git_project(self, rel: str) -> Path:
@@ -178,18 +185,113 @@ class Env:
                 fh.write("\n")
 
     def read_events_text(self) -> str:
-        """导出全部持久化表的文本列拼接，用于隐私断言（F9，含游标快照）。"""
-        import sqlite3
-
+        """导出全部持久化表的文本列拼接，用于隐私断言（F9/P2，含游标快照）。"""
         conn = sqlite3.connect(str(self.db))
         try:
             parts: list[str] = []
-            for table in ("events", "parse_errors", "scan_cursors", "meta"):
+            for table in (
+                "events", "parse_errors", "scan_cursors",
+                "diagnostics", "source_cursors", "meta",
+            ):
                 for row in conn.execute(f"SELECT * FROM {table}"):
                     parts.extend(str(v) for v in row if v is not None)
             return "\n".join(parts)
         finally:
             conn.close()
+
+
+# ---- logs_2.sqlite fixture（PHASE-2-PLAN §5 P2-A：结构保真，正文为占位符） ----
+
+LOGS_SCHEMA = """
+CREATE TABLE logs (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  ts_nanos INTEGER NOT NULL DEFAULT 0,
+  level TEXT,
+  target TEXT,
+  feedback_log_body TEXT,
+  module_path TEXT,
+  file TEXT,
+  line INTEGER,
+  thread_id TEXT,
+  process_uuid TEXT,
+  estimated_bytes INTEGER
+)
+"""
+
+_LOGS_COLUMNS = (
+    "id", "ts", "ts_nanos", "level", "target", "feedback_log_body",
+    "module_path", "file", "line", "thread_id", "process_uuid", "estimated_bytes",
+)
+
+
+def log_row(
+    row_id: int,
+    ts: int,
+    target: str,
+    *,
+    level: str = "INFO",
+    ts_nanos: int = 0,
+    thread_id: str | None = None,
+    body: str = "<placeholder>",
+    module_path: str = "codex_core::mod",
+    file: str = "mod.rs",
+    line: int = 1,
+) -> dict:
+    """单行 logs 记录；body 由调用方放哨兵串，断言绝不进 observer 库。"""
+    return {
+        "id": row_id,
+        "ts": ts,
+        "ts_nanos": ts_nanos,
+        "level": level,
+        "target": target,
+        "feedback_log_body": body,
+        "module_path": module_path,
+        "file": file,
+        "line": line,
+        "thread_id": thread_id,
+        "process_uuid": "<process>",
+        "estimated_bytes": len(body),
+    }
+
+
+def _insert_logs(conn: sqlite3.Connection, rows: list[dict]) -> None:
+    cols = ", ".join(_LOGS_COLUMNS)
+    marks = ", ".join(f":{c}" for c in _LOGS_COLUMNS)
+    conn.executemany(f"INSERT INTO logs ({cols}) VALUES ({marks})", rows)
+    conn.commit()
+
+
+def write_logs_db(path: Path, rows: list[dict]) -> Path:
+    """新建 logs fixture 库（已存在则先删除）。"""
+    path = Path(path)
+    if path.exists():
+        path.unlink()
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(LOGS_SCHEMA)
+        _insert_logs(conn, rows)
+    finally:
+        conn.close()
+    return path
+
+
+def append_logs_db(path: Path, rows: list[dict]) -> None:
+    """向既有 logs fixture 追加行（保持同一 inode，测试增量游标）。"""
+    conn = sqlite3.connect(str(path))
+    try:
+        _insert_logs(conn, rows)
+    finally:
+        conn.close()
+
+
+def replace_logs_db(path: Path, rows: list[dict]) -> Path:
+    """原子替换 logs fixture（先写临时文件再 rename），inode 变化 → 身份变化。"""
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    write_logs_db(tmp, rows)
+    os.replace(tmp, path)
+    return path
 
 
 # ---- F1-F9 结构模板 ----

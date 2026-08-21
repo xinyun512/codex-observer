@@ -12,7 +12,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 from . import PARSER_VERSION
-from .model import Event, iso_z
+from .model import Diagnostic, Event, iso_z
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -74,6 +74,44 @@ CREATE TABLE IF NOT EXISTS scan_cursors (
   context_json TEXT,             -- 解析上下文快照（session_cwd/turn_cwd/open_turns）
   updated_at TEXT NOT NULL
 );
+-- Phase 2：诊断是可重建投影，独立于追加式事件表（PHASE-2-PLAN §3）
+CREATE TABLE IF NOT EXISTS diagnostics (
+  id TEXT PRIMARY KEY,
+  dedupe_key TEXT NOT NULL UNIQUE, -- source+source_ref+kind+parser_version 的 SHA-256
+  diagnostic_kind TEXT NOT NULL,   -- retry_observed|failure_observed|timeout_observed|router_error|mcp_lifecycle|quality
+  evidence_level TEXT NOT NULL,    -- direct|inferred|unlinked
+  status TEXT NOT NULL,            -- observed|resolved|unknown
+  project_id TEXT,
+  project_name TEXT,
+  thread_id TEXT,
+  turn_id TEXT,
+  call_id TEXT,
+  related_event_id TEXT,           -- 仅 direct/唯一 inferred 才允许填写
+  retry_of TEXT,
+  diagnostic_code TEXT,            -- 白名单代码，如 responses_retry
+  retry_index INTEGER,
+  candidate_count INTEGER NOT NULL DEFAULT 0, -- 关联候选数（P2-B）
+  timestamp TEXT,
+  timestamp_confidence TEXT,
+  raw_source TEXT NOT NULL,        -- logs_2
+  raw_ref TEXT NOT NULL,           -- JSON：{source,kind,file,table,row_id}，不含路径
+  source_identity TEXT NOT NULL,
+  parser_version TEXT NOT NULL,
+  scanned_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_diag_kind ON diagnostics(diagnostic_kind, evidence_level);
+CREATE INDEX IF NOT EXISTS idx_diag_thread ON diagnostics(thread_id);
+-- SQLite 类源的稳定三元组游标（ts, ts_nanos, row_id）
+CREATE TABLE IF NOT EXISTS source_cursors (
+  source_name TEXT PRIMARY KEY,  -- logs
+  source_identity TEXT NOT NULL, -- st_dev:st_ino
+  last_ts INTEGER NOT NULL,
+  last_ts_nanos INTEGER NOT NULL,
+  last_row_id INTEGER NOT NULL,
+  rows_read INTEGER NOT NULL DEFAULT 0, -- 该源累计读取行数（含重扫后重置）
+  context_version TEXT NOT NULL,        -- 写入时的 parser_version
+  updated_at TEXT NOT NULL
+);
 """
 
 _EVENT_COLUMNS = (
@@ -109,6 +147,11 @@ class EventStore:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(scan_cursors)")}
         if "context_json" not in cols:
             self.conn.execute("ALTER TABLE scan_cursors ADD COLUMN context_json TEXT")
+        dcols = {r[1] for r in self.conn.execute("PRAGMA table_info(diagnostics)")}
+        if "candidate_count" not in dcols:
+            self.conn.execute(
+                "ALTER TABLE diagnostics ADD COLUMN candidate_count INTEGER NOT NULL DEFAULT 0"
+            )
 
     @contextlib.contextmanager
     def atomic(self):
@@ -158,8 +201,10 @@ class EventStore:
         self.set_meta("last_scan", _now())
 
     def stored_parser_versions(self) -> list[str]:
-        rows = self.conn.execute("SELECT DISTINCT parser_version FROM events").fetchall()
-        return sorted(r[0] for r in rows)
+        rows = self.conn.execute(
+            "SELECT parser_version FROM events UNION SELECT parser_version FROM diagnostics"
+        ).fetchall()
+        return sorted({r[0] for r in rows})
 
     # ---- 写入 ----
 
@@ -245,6 +290,138 @@ class EventStore:
             self.conn.execute("DELETE FROM parse_errors")
             self.conn.execute("DELETE FROM scan_cursors")
 
+    # ---- Phase 2：诊断投影与 SQLite 源游标 ----
+
+    _DIAG_COLUMNS = (
+        "id", "dedupe_key", "diagnostic_kind", "evidence_level", "status",
+        "project_id", "project_name", "thread_id", "turn_id", "call_id",
+        "related_event_id", "retry_of", "diagnostic_code", "retry_index",
+        "candidate_count", "timestamp", "timestamp_confidence", "raw_source", "raw_ref",
+        "source_identity", "parser_version", "scanned_at",
+    )
+
+    def insert_diagnostics(self, diags: list[Diagnostic]) -> tuple[int, int]:
+        """批量 INSERT OR IGNORE；返回 (inserted, skipped)。dedupe_key 保证幂等。"""
+        if not diags:
+            return (0, 0)
+        now = _now()
+        rows = [
+            (
+                d.id, d.dedupe_key(), d.diagnostic_kind, d.evidence_level, d.status,
+                d.project_id, d.project_name, d.thread_id, d.turn_id, d.call_id,
+                d.related_event_id, d.retry_of, d.diagnostic_code, d.retry_index,
+                d.candidate_count, d.timestamp, d.timestamp_confidence,
+                d.raw_source, d.raw_ref_json(),
+                d.source_identity, d.parser_version, now,
+            )
+            for d in diags
+        ]
+        with self.atomic():
+            cur = self.conn.executemany(
+                f"INSERT OR IGNORE INTO diagnostics({', '.join(self._DIAG_COLUMNS)}) "
+                f"VALUES({', '.join('?' for _ in self._DIAG_COLUMNS)})",
+                rows,
+            )
+        inserted = max(cur.rowcount or 0, 0)
+        return (inserted, len(rows) - inserted)
+
+    def get_source_cursor(self, source_name: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT source_identity, last_ts, last_ts_nanos, last_row_id,"
+            " rows_read, context_version, updated_at"
+            " FROM source_cursors WHERE source_name=?",
+            (source_name,),
+        ).fetchone()
+
+    def set_source_cursor(
+        self,
+        source_name: str,
+        identity: str,
+        last_ts: int,
+        last_ts_nanos: int,
+        last_row_id: int,
+        rows_read: int,
+        context_version: str,
+    ) -> None:
+        with self.atomic():
+            self.conn.execute(
+                "INSERT INTO source_cursors"
+                "(source_name, source_identity, last_ts, last_ts_nanos, last_row_id,"
+                " rows_read, context_version, updated_at) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(source_name) DO UPDATE SET"
+                " source_identity=excluded.source_identity, last_ts=excluded.last_ts,"
+                " last_ts_nanos=excluded.last_ts_nanos, last_row_id=excluded.last_row_id,"
+                " rows_read=excluded.rows_read, context_version=excluded.context_version,"
+                " updated_at=excluded.updated_at",
+                (
+                    source_name, identity, last_ts, last_ts_nanos, last_row_id,
+                    rows_read, context_version, _now(),
+                ),
+            )
+
+    def delete_source_data(self, source_name: str, raw_source: str) -> None:
+        """源替换/版本不兼容：删除该源的诊断与游标（调用方负责包入外层事务）。"""
+        with self.atomic():
+            self.conn.execute("DELETE FROM diagnostics WHERE raw_source=?", (raw_source,))
+            self.conn.execute("DELETE FROM source_cursors WHERE source_name=?", (source_name,))
+
+    def delete_all_source_data(self) -> None:
+        """--full：删除全部 SQLite 源的诊断与游标。"""
+        with self.atomic():
+            self.conn.execute("DELETE FROM diagnostics")
+            self.conn.execute("DELETE FROM source_cursors")
+
+    def diagnostic_counts_by_level(self) -> dict[str, int]:
+        return {
+            r[0]: r[1]
+            for r in self.conn.execute(
+                "SELECT evidence_level, COUNT(*) FROM diagnostics GROUP BY evidence_level"
+            )
+        }
+
+    def diagnostic_counts_by_kind(self) -> dict[str, int]:
+        return {
+            r[0]: r[1]
+            for r in self.conn.execute(
+                "SELECT diagnostic_kind, COUNT(*) FROM diagnostics GROUP BY diagnostic_kind"
+            )
+        }
+
+    # ---- P2-B 诊断关联查询 ----
+
+    def find_events_by_call_id(self, call_id: str, limit: int = 2) -> list[sqlite3.Row]:
+        """call_id 查 tool_call_started；同一调用天然有 started+finished 两行，
+        只看 started 才能用行数判断候选唯一性。"""
+        return self.conn.execute(
+            "SELECT id, thread_id, turn_id, project_id, project_name, event_type"
+            " FROM events WHERE call_id=? AND event_type='tool_call_started'"
+            " ORDER BY timestamp LIMIT ?",
+            (call_id, limit),
+        ).fetchall()
+
+    def find_events_by_turn_id(self, turn_id: str, limit: int = 2) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, thread_id, turn_id, project_id, project_name, event_type"
+            " FROM events WHERE turn_id=? ORDER BY timestamp LIMIT ?",
+            (turn_id, limit),
+        ).fetchall()
+
+    def find_turn_candidates_at(self, thread_id: str, ts_iso: str) -> list[sqlite3.Row]:
+        """thread 内容纳 ts_iso 的回合候选：start ≤ ts ≤ end（未结束回合开口）。"""
+        rows = self.conn.execute(
+            "SELECT turn_id, thread_id, project_id, project_name,"
+            " MIN(CASE WHEN event_type='turn_started' THEN timestamp END) AS start_ts,"
+            " MAX(CASE WHEN event_type='turn_finished' THEN timestamp END) AS end_ts"
+            " FROM events WHERE thread_id=? AND turn_id IS NOT NULL GROUP BY turn_id",
+            (thread_id,),
+        ).fetchall()
+        return [
+            r for r in rows
+            if r["start_ts"] is not None
+            and r["start_ts"] <= ts_iso
+            and (r["end_ts"] is None or ts_iso <= r["end_ts"])
+        ]
+
     # ---- 查询支撑 ----
 
     def find_tool_start(self, pair_scope: str, call_id: str) -> sqlite3.Row | None:
@@ -296,20 +473,31 @@ class EventStore:
     # ---- 数据管理 ----
 
     def delete_project(self, project_id: str) -> int:
+        """删除项目的事件和已关联诊断投影。"""
         with self.atomic():
-            cur = self.conn.execute("DELETE FROM events WHERE project_id=?", (project_id,))
-        return max(cur.rowcount or 0, 0)
+            event_cur = self.conn.execute("DELETE FROM events WHERE project_id=?", (project_id,))
+            diag_cur = self.conn.execute(
+                "DELETE FROM diagnostics WHERE project_id=?", (project_id,)
+            )
+        return max(event_cur.rowcount or 0, 0) + max(diag_cur.rowcount or 0, 0)
 
     def delete_before(self, iso_utc: str) -> int:
         with self.atomic():
             cur = self.conn.execute("DELETE FROM events WHERE timestamp < ?", (iso_utc,))
             self.conn.execute("DELETE FROM parse_errors WHERE scanned_at < ?", (iso_utc,))
+            self.conn.execute(
+                "DELETE FROM diagnostics WHERE timestamp IS NOT NULL AND timestamp < ?",
+                (iso_utc,),
+            )
         return max(cur.rowcount or 0, 0)
 
     def purge(self) -> None:
         """只清空 observer 自己的数据，不触碰任何 Codex 文件。"""
         with self.atomic():
-            for table in ("events", "parse_errors", "scan_cursors", "meta"):
+            for table in (
+                "events", "parse_errors", "scan_cursors",
+                "diagnostics", "source_cursors", "meta",
+            ):
                 self.conn.execute(f"DELETE FROM {table}")
 
     def db_size_bytes(self) -> int:

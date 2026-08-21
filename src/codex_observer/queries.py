@@ -6,12 +6,17 @@ completed/dangling 是从不可变原始事件派生的查询投影（MVP-SPEC �
 
 from __future__ import annotations
 
+import glob
+import json
 import math
+import os
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .model import iso_z, parse_timestamp
+from .sources.logs import SOURCE_NAME as LOGS_SOURCE
+from .sources.logs import source_row_count
 from .store import EventStore
 
 MIN_DURATION_SAMPLES = 20
@@ -358,7 +363,220 @@ def thread_show(store: EventStore, ref: str) -> dict | None:
         "tool_dangling": tool_started - tool_finished,
         "mcp_total": mcp_total,
         "mcp_failed": mcp_failed,
+        "diagnostics": _thread_diag_summary(store, thread_id),
         "timeline": [dict(r) for r in rows],
+    }
+
+
+def _thread_diag_summary(store: EventStore, thread_id: str) -> dict:
+    """thread show 的诊断摘要（PHASE-2-PLAN §4）：只含计数，不含正文。"""
+    by_level = {
+        r[0]: r[1]
+        for r in store.query(
+            "SELECT evidence_level, COUNT(*) FROM diagnostics WHERE thread_id=?"
+            " GROUP BY evidence_level",
+            (thread_id,),
+        )
+    }
+    return {"total": sum(by_level.values()), "by_level": by_level}
+
+
+# ---- P2-C：调用链（thread trace） ----
+
+
+def _find_turn_id(store: EventStore, thread_id: str, ref: str) -> str | None:
+    row = store.query(
+        "SELECT turn_id FROM events WHERE thread_id=? AND turn_id=? LIMIT 1",
+        (thread_id, ref),
+    )
+    if row:
+        return ref
+    rows = store.query(
+        "SELECT DISTINCT turn_id FROM events WHERE thread_id=? AND turn_id LIKE ?",
+        (thread_id, ref + "%"),
+    )
+    ids = [r[0] for r in rows]
+    return ids[0] if len(ids) == 1 else None
+
+
+def _event_detail(r) -> str:
+    et = r["event_type"]
+    if et.startswith("tool_call"):
+        return f"{r['tool_name'] or '?'} ({r['tool_kind'] or '?'})"
+    if et == "mcp_call_finished":
+        detail = f"{r['mcp_server']}/{r['mcp_tool']}"
+        if r["error_class"]:
+            detail += f" {r['error_class']}"
+        return detail
+    return ""
+
+
+def _diag_detail(d) -> str:
+    detail = d["diagnostic_code"] or ""
+    if d["retry_index"] is not None:
+        detail += f" retry#{d['retry_index']}"
+    if d["related_event_id"]:
+        detail += f" -> event {d['related_event_id'][:8]}"
+    elif d["call_id"]:
+        detail += f" -> call {d['call_id']}"
+    elif d["turn_id"]:
+        detail += f" -> turn {d['turn_id'][:8]}"
+    else:
+        detail += " (unlinked)"
+    return detail.strip()
+
+
+def thread_trace(store: EventStore, ref: str, turn_ref: str | None = None) -> dict | None:
+    """thread/turn 事件 + 诊断投影的合并时间线（PHASE-2-PLAN §5 P2-C）。
+
+    仅由已存事件与诊断投影构成，不声称是 Codex 内部完整 trace；
+    排序键 (timestamp, 类别, 源内序号) 完全确定，同一数据库重复运行输出稳定。
+    """
+    thread_id = _find_thread_id(store, ref)
+    if thread_id is None:
+        return None
+    turn_id = None
+    if turn_ref is not None:
+        turn_id = _find_turn_id(store, thread_id, turn_ref)
+        if turn_id is None:
+            raise LookupError(f"会话 {thread_id} 中未找到回合: {turn_ref}")
+    cond, params = ["thread_id=?"], [thread_id]
+    if turn_id:
+        cond.append("turn_id=?")
+        params.append(turn_id)
+    where = " AND ".join(cond)
+    events = store.query(
+        f"SELECT * FROM events WHERE {where} ORDER BY timestamp, raw_file, raw_line",
+        tuple(params),
+    )
+    diags = store.query(
+        f"SELECT * FROM diagnostics WHERE {where} ORDER BY timestamp, id",
+        tuple(params),
+    )
+    finished_calls = {
+        (r["pair_scope"], r["call_id"]) for r in events if r["event_type"] == "tool_call_finished"
+    }
+    finished_turns = {
+        (r["pair_scope"], r["turn_id"]) for r in events if r["event_type"] == "turn_finished"
+    }
+    entries: list[dict] = []
+    dangling_tools = dangling_turns = 0
+    for r in events:
+        et = r["event_type"]
+        status = r["status"]
+        if et == "tool_call_started" and (r["pair_scope"], r["call_id"]) not in finished_calls:
+            status = "dangling"
+            dangling_tools += 1
+        elif et == "turn_started" and (r["pair_scope"], r["turn_id"]) not in finished_turns:
+            status = "dangling"
+            dangling_turns += 1
+        entries.append({
+            "timestamp": r["timestamp"],
+            "entry_type": "event",
+            "id": r["id"],
+            "name": et,
+            "status": status,
+            "detail": _event_detail(r),
+            "duration_ms": r["duration_ms"],
+            "turn_id": r["turn_id"],
+            "call_id": r["call_id"],
+            "raw_ref": f"{r['raw_file']}:{r['raw_line']}",
+        })
+    level_counts: dict[str, int] = {}
+    for d in diags:
+        level_counts[d["evidence_level"]] = level_counts.get(d["evidence_level"], 0) + 1
+        ref_json = json.loads(d["raw_ref"])
+        entries.append({
+            "timestamp": d["timestamp"],
+            "entry_type": "diagnostic",
+            "id": d["id"],
+            "name": d["diagnostic_kind"],
+            "status": d["evidence_level"],
+            "detail": _diag_detail(d),
+            "duration_ms": None,
+            "turn_id": d["turn_id"],
+            "call_id": d["call_id"],
+            "raw_ref": f"{ref_json['file']}:{ref_json['table']}:{ref_json['row_id']}",
+        })
+    # 排序稳定：同 timestamp 先事件（事实）后诊断（投影）；事件按源内 ref，诊断按 id
+    _rank = {"event": 0, "diagnostic": 1}
+    entries.sort(key=lambda e: (e["timestamp"] or "", _rank[e["entry_type"]], e["raw_ref"], e["id"]))
+    return {
+        "thread_id": thread_id,
+        "turn_id": turn_id,
+        "entries": entries,
+        "summary": {
+            "events": len(events),
+            "diagnostics": len(diags),
+            "dangling_tool_calls": dangling_tools,
+            "dangling_turns": dangling_turns,
+            "evidence_level_counts": level_counts,
+        },
+    }
+
+
+# ---- P2-C：数据质量报告 ----
+
+
+def quality_report(store: EventStore, *, rollout_dir: str | None, logs_db: str) -> dict:
+    """源健康 / 游标延迟 / parse error / dangling / 未关联诊断 / 低置信度时间戳。
+
+    所有数字可由 SQL 重新计算（封版门槛 §6）；正文不参与任何统计。
+    """
+    if rollout_dir is None:
+        rollout = {"status": "missing", "path": None, "files_on_disk": None}
+    else:
+        rollout = {
+            "status": "ok",
+            "path": rollout_dir,
+            "files_on_disk": len(glob.glob(os.path.join(rollout_dir, "*.jsonl"))),
+        }
+    rollout["files_tracked"] = store.count("scan_cursors")
+
+    logs: dict = {"status": "ok", "path": logs_db}
+    if not os.path.isfile(logs_db):
+        logs = {"status": "missing", "path": logs_db}
+    else:
+        try:
+            logs["rows_total"] = source_row_count(logs_db)
+        except Exception as exc:  # 只读打开失败不阻塞报告其余部分
+            logs = {"status": f"unavailable: {type(exc).__name__}", "path": logs_db}
+    cursor = store.get_source_cursor(LOGS_SOURCE)
+    logs["rows_read"] = cursor["rows_read"] if cursor else 0
+    logs["cursor_ts"] = None
+    if cursor:
+        logs["cursor_ts"] = iso_z(
+            datetime.fromtimestamp(
+                cursor["last_ts"] + cursor["last_ts_nanos"] / 1_000_000_000, tz=timezone.utc
+            )
+        )
+    if logs.get("rows_total") is not None:
+        logs["cursor_lag_rows"] = max(0, logs["rows_total"] - logs["rows_read"])
+
+    err_rows = store.query(
+        "SELECT kind, COUNT(*) AS c FROM parse_errors GROUP BY kind ORDER BY kind"
+    )
+    parse_errors = {r["kind"]: r["c"] for r in err_rows}
+    dang = dangling_counts(store, Window())
+    by_level = store.diagnostic_counts_by_level()
+    diag_total = sum(by_level.values())
+    low_events = store.query(
+        "SELECT COUNT(*) AS c FROM events WHERE timestamp_confidence='low'"
+    )[0]["c"]
+    low_diags = store.query(
+        "SELECT COUNT(*) AS c FROM diagnostics WHERE timestamp_confidence='low'"
+    )[0]["c"]
+    return {
+        "sources": {"rollout": rollout, LOGS_SOURCE: logs},
+        "parse_errors": {"total": sum(parse_errors.values()), "by_kind": parse_errors},
+        "dangling": dang,
+        "diagnostics": {
+            "total": diag_total,
+            "by_level": by_level,
+            "by_kind": store.diagnostic_counts_by_kind(),
+            "unlinked_ratio": (by_level.get("unlinked", 0) / diag_total) if diag_total else None,
+        },
+        "low_confidence_timestamps": {"events": low_events, "diagnostics": low_diags},
     }
 
 

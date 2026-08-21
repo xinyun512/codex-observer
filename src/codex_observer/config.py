@@ -14,6 +14,7 @@ DEFAULT_CONFIG_PATH = "~/.config/codex-observer/config.toml"
 DEFAULT_DATABASE = "~/.local/share/codex-observer/observer.sqlite"
 DEFAULT_SOURCE = "~/.codex/archived_sessions"
 FALLBACK_SOURCE = "~/.codex/sqlite/archived_sessions"
+DEFAULT_LOGS_DB = "~/.codex/logs_2.sqlite"
 
 
 class ConfigError(Exception):
@@ -31,6 +32,7 @@ class Config:
     retention_days: int = 180
     archived_sessions: str = field(default_factory=lambda: _expand(DEFAULT_SOURCE))
     fallback_sessions: str = field(default_factory=lambda: _expand(FALLBACK_SOURCE))
+    logs_db: str = field(default_factory=lambda: _expand(DEFAULT_LOGS_DB))  # Phase 2 补充源
     projects: dict[str, str] = field(default_factory=dict)  # 规范化路径 -> 展示名
     config_path: str | None = None
 
@@ -75,6 +77,8 @@ def load_config(path: str | None = None) -> Config:
         cfg.archived_sessions = _expand(str(sources["archived_sessions"]))
     if "fallback_sessions" in sources:
         cfg.fallback_sessions = _expand(str(sources["fallback_sessions"]))
+    if "logs_db" in sources:
+        cfg.logs_db = _expand(str(sources["logs_db"]))
 
     projects = data.get("projects") or {}
     if not isinstance(projects, dict):

@@ -6,6 +6,8 @@ retention_days = 180
 
 [sources]
 archived_sessions = "~/.codex/archived_sessions"
+# Phase 2 补充源（只读，mode=ro&immutable=1）
+logs_db = "~/.codex/logs_2.sqlite"
 
 [projects]
 # Map a project path to a stable display name.
