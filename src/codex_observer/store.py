@@ -125,6 +125,25 @@ CREATE TABLE IF NOT EXISTS source_probe_reports (
 );
 CREATE INDEX IF NOT EXISTS idx_probe_reports_category ON source_probe_reports(category, probed_at);
 CREATE INDEX IF NOT EXISTS idx_probe_reports_probe_id ON source_probe_reports(probe_id);
+-- V3-B：能力清单投影（PRD-V3 §5.2）
+CREATE TABLE IF NOT EXISTS capability_inventory (
+  id TEXT PRIMARY KEY,
+  capability_type TEXT NOT NULL,    -- skill | plugin
+  name TEXT NOT NULL,               -- 脱敏名称
+  version TEXT,                     -- 版本
+  provider TEXT,                    -- provider
+  source_category TEXT NOT NULL,    -- primary | fallback | user_defined
+  manifest_hash TEXT,               -- manifest 内容 SHA-256
+  installed_at TEXT,                -- 首次发现时间
+  last_seen_at TEXT,                -- 最近观测时间
+  usage_status TEXT NOT NULL,       -- observed | installed_only | unsupported
+  call_count INTEGER NOT NULL DEFAULT 0,  -- 观测到的调用次数
+  evidence_level TEXT NOT NULL      -- direct | inferred | unlinked | installed | unsupported
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_capability_unique 
+ON capability_inventory(capability_type, name, version, provider);
+CREATE INDEX IF NOT EXISTS idx_capability_type ON capability_inventory(capability_type, usage_status);
+CREATE INDEX IF NOT EXISTS idx_capability_last_seen ON capability_inventory(last_seen_at);
 """
 
 _EVENT_COLUMNS = (
@@ -511,7 +530,7 @@ class EventStore:
             for table in (
                 "events", "parse_errors", "scan_cursors",
                 "diagnostics", "source_cursors", "meta",
-                "source_probe_reports",
+                "source_probe_reports", "capability_inventory",
             ):
                 self.conn.execute(f"DELETE FROM {table}")
 
@@ -553,6 +572,83 @@ class EventStore:
             "SELECT * FROM source_probe_reports WHERE probe_id=? ORDER BY category",
             (probe_id,),
         ).fetchall()
+
+    # ---- V3-B：能力清单 ----
+
+    def capability_list(
+        self,
+        capability_type: str | None = None,
+        provider: str | None = None,
+        usage_status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[sqlite3.Row]:
+        """查询能力清单。"""
+        sql = "SELECT * FROM capability_inventory WHERE 1=1"
+        params: list = []
+        if capability_type is not None:
+            sql += " AND capability_type=?"
+            params.append(capability_type)
+        if provider is not None:
+            sql += " AND provider=?"
+            params.append(provider)
+        if usage_status is not None:
+            sql += " AND usage_status=?"
+            params.append(usage_status)
+        sql += " ORDER BY last_seen_at DESC NULLS LAST, name LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+        return self.conn.execute(sql, tuple(params)).fetchall()
+
+    def capability_count(
+        self,
+        capability_type: str | None = None,
+        provider: str | None = None,
+        usage_status: str | None = None,
+    ) -> int:
+        """能力清单总数。"""
+        sql = "SELECT COUNT(*) FROM capability_inventory WHERE 1=1"
+        params: list = []
+        if capability_type is not None:
+            sql += " AND capability_type=?"
+            params.append(capability_type)
+        if provider is not None:
+            sql += " AND provider=?"
+            params.append(provider)
+        if usage_status is not None:
+            sql += " AND usage_status=?"
+            params.append(usage_status)
+        return self.conn.execute(sql, tuple(params)).fetchone()[0]
+
+    def capability_get(self, capability_id: str) -> sqlite3.Row | None:
+        """按 ID 获取能力。"""
+        return self.conn.execute(
+            "SELECT * FROM capability_inventory WHERE id=?",
+            (capability_id,),
+        ).fetchone()
+
+    def capability_update_observed(
+        self,
+        capability_type: str,
+        name: str,
+        version: str | None,
+        provider: str | None,
+        evidence_level: str,
+    ) -> None:
+        """更新能力为已观测（调用事实）。
+
+        只在证据等级为 direct 或 inferred 时调用。
+        """
+        if evidence_level not in ("direct", "inferred"):
+            return
+        now = _now()
+        with self.atomic():
+            self.conn.execute(
+                "UPDATE capability_inventory"
+                " SET usage_status='observed', last_seen_at=?, call_count=call_count+1,"
+                " evidence_level=?"
+                " WHERE capability_type=? AND name=? AND version IS ? AND provider IS ?",
+                (now, evidence_level, capability_type, name, version, provider),
+            )
 
     def db_size_bytes(self) -> int:
         try:
