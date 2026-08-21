@@ -1,0 +1,225 @@
+# codex-observer
+
+**Codex 会话的本地观测工具：把 rollout 日志变成可查询的事件链。**
+**Local observability for Codex sessions — turn rollout logs into a queryable event chain.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python >= 3.11](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](https://www.python.org/)
+[![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)]()
+
+[English](#english) | [中文](#中文)
+
+---
+
+## 中文
+
+`codex-observer` 从本机 Codex 日志构建可追溯事件链：
+
+```text
+项目 → 会话 → 回合 → 工具/MCP 调用 → 结果
+```
+
+它回答“**调用了什么、何时调用、是否失败、属于哪个项目、耗时多久**”，而不是只给你一个总次数。
+
+### 特性
+
+- **只读增量扫描** `~/.codex/archived_sessions/rollout-*.jsonl`；字节级游标，重复扫描幂等（dedupe_key 去重）
+- **独立 SQLite 事件库**；`scan --full` 在同一事务内删除并重建，崩溃可回滚
+- **项目归属**：按 Git 根归并同仓库会话，`project_id = sha256(git_root)[:16]`，稳定且不含路径
+- **统计口径清晰**：工具完成率、MCP 成功率、耗时 P50/P95/avg/max、dangling（未配对调用）单列计数
+- **输出友好**：终端表格、JSON（带 meta 包裹）、Markdown、CSV；任一事件可用 `raw_ref` 回溯到 `文件名:行号`
+- **零第三方依赖**，Python ≥ 3.11，断网可完整运行
+- **隐私优先**：提示词、代码、工具入参/出参等内容黑名单字段绝不落库；数据库与游标快照均不含绝对路径；全程本地，无网络请求
+
+### 安装
+
+```bash
+git clone https://github.com/xinyun512/codex-observer.git
+cd codex-observer
+pip install -e .          # 安装 CLI；零依赖，仅需 Python ≥ 3.11
+```
+
+也可以不安装，直接以源码运行：下文所有 `codex-observer ...` 均可替换为
+`PYTHONPATH=src python3 -m codex_observer ...`。
+
+### 快速开始
+
+```bash
+codex-observer scan                  # 扫描并增量入库（只读，不触碰 ~/.codex）
+codex-observer status                # 库状态：事件数、parser 版本、数据源
+codex-observer report --today        # 今日总览
+codex-observer tool stats --today    # 工具调用统计（完成率/耗时）
+codex-observer mcp stats --today     # MCP server/tool 统计（成功率/错误类别）
+codex-observer thread show <id>      # 会话时间线（支持 id 前缀）
+codex-observer events list --failed  # 只看失败事件
+```
+
+报告示例：
+
+```text
+$ codex-observer report --today
+codex-observer report
+range: 2026-08-20T16:00:00.000Z .. 2026-08-21T16:00:00.000Z (tz=Asia/Shanghai)
+last_scan: 2026-08-21T01:56:23.868Z  parser_version: 0.3.0
+
+sessions: 3  threads: 3
+turns: 12 started, 12 finished (1 cancelled, 0 dangling)
+tool calls: 47 completed, 1 dangling (completion 97.9%)
+mcp calls: 15 (success 93.3%, failed 1)
+dangling total: 1
+
+Top tools
+tool         kind      completed  dangling  completion  p50    p95
+-----------  --------  ---------  --------  ----------  -----  -----
+exec_command function  30         1         96.8%       194ms  5.8s
+apply_patch  custom    12         0         100.0%      98ms   371ms
+```
+
+### 命令一览
+
+| 命令 | 说明 |
+|---|---|
+| `scan [--full]` | 增量扫描；`--full` 原子重建 |
+| `status` | 数据库、版本、数据源状态 |
+| `report --today \| --since ISO [--until ISO]` | 窗口总览（`--json` / `--markdown`） |
+| `project list` / `project show P` | 项目维度（P 支持 id 前缀或展示名） |
+| `thread show THREAD_ID` | 会话时间线与 raw_ref 回溯 |
+| `tool stats` / `mcp stats` | 工具 / MCP 统计（可按窗口、项目过滤） |
+| `events list [--type T] [--failed]` | 事件明细 |
+| `export --format json\|csv\|markdown` | 导出事件 |
+| `data list` / `data delete` / `data purge --yes` | observer 库的数据管理（不触碰 Codex 原始日志） |
+
+退出码：`0` 成功；`1` 致命错误（配置损坏、库不可写）；`2` 完成但有警告（源缺失、parse_error>0）。
+
+### 配置
+
+默认读取 `~/.config/codex-observer/config.toml`（可用 `--config` 覆盖），见 [examples/config.toml](examples/config.toml)：
+
+```toml
+timezone = "Asia/Shanghai"
+database = "~/.local/share/codex-observer/observer.sqlite"
+
+[sources]
+archived_sessions = "~/.codex/archived_sessions"
+
+[projects]
+# 手工映射优先于 Git 根探测：路径前缀 → 展示名
+# "/absolute/path/to/project" = "my-project"
+```
+
+### 隐私
+
+这是本工具的核心设计约束，详见 [docs/PRIVACY.md](docs/PRIVACY.md)：
+
+- 只读 Codex 日志；绝不写 `~/.codex` 的任何文件
+- 内容黑名单字段（`arguments`/`input`/`output`/`content`/`message` 等）绝不入库
+- 不保存绝对项目路径（包括增量游标快照）；MCP 失败只记录 `Err` 的类型签名（如 `Err:timeout`）
+- 无网络请求，无遥测；`data purge --yes` 可彻底清空 observer 数据
+
+### 开发
+
+```bash
+PYTHONPATH=src python3.11 -m unittest discover -s tests -t . -v
+```
+
+测试以代码合成脱敏 fixture（F1-F9），覆盖增量幂等、同名替换、原子重建、隐私断言、性能锚点（83k 行全量 < 60s）等 28 项验收回归。
+
+```text
+src/codex_observer/
+├── sources/rollout.py   # JSONL 增量适配器与规范化映射
+├── store.py             # SQLite 事件库、游标、原子事务
+├── attribution.py       # 项目归属链（手工映射 → Git 根 → unknown）
+├── queries.py           # 派生查询（统计、dangling、时间线）
+├── render.py / cli.py   # 输出渲染与命令行
+└── model.py / config.py # 事件模型与配置
+```
+
+### 文档
+
+- [MVP 规格（实现契约）](docs/MVP-SPEC.md) · [数据源验证报告](docs/DATA-SOURCES.md) · [事件模型](docs/EVENT-MODEL.md)
+- [产品需求](docs/PRD.md) · [系统架构](docs/ARCHITECTURE.md) · [CLI 设计](docs/CLI.md)
+- [隐私与安全](docs/PRIVACY.md) · [开发路线](docs/ROADMAP.md) · [MVP 验收清单](docs/ACCEPTANCE.md)
+- [事件 JSON Schema](schemas/event.schema.json)
+
+### 状态与非目标
+
+Phase 1（JSONL MVP）已完成并封版。规划中：Phase 2 接入 `logs_2.sqlite`（重试 / MCP 连接生命周期）与实时 watch；Phase 3 Web UI。
+
+MVP 不做：自动点击“继续”、重试 Codex 会话、修改 Codex 数据库、云端上传、团队权限与计费。
+
+---
+
+## English
+
+`codex-observer` builds a traceable event chain from your local Codex logs:
+
+```text
+project → session → turn → tool/MCP call → result
+```
+
+It answers **what was called, when, whether it failed, which project it belongs to, and how long it took** — not just raw counts.
+
+### Features
+
+- **Read-only incremental scan** of `~/.codex/archived_sessions/rollout-*.jsonl`; byte-offset cursors, idempotent rescans (dedupe keys)
+- **Standalone SQLite event store**; `scan --full` deletes and rebuilds in a single transaction (crash-safe)
+- **Project attribution**: sessions merged by Git root; `project_id = sha256(git_root)[:16]` — stable, path-free
+- **Clear metrics**: tool completion rate, MCP success rate, P50/P95/avg/max durations, dangling (unpaired) calls counted separately
+- **Friendly output**: terminal tables, JSON (meta-wrapped), Markdown, CSV; every event traceable via `raw_ref` (`file:line`)
+- **Zero third-party dependencies**, Python ≥ 3.11, fully offline
+- **Privacy-first**: prompt/code/tool payload fields are never persisted; no absolute paths anywhere (including scan cursor snapshots); local only, no network calls
+
+### Install
+
+```bash
+git clone https://github.com/xinyun512/codex-observer.git
+cd codex-observer
+pip install -e .          # installs the CLI; Python ≥ 3.11, zero deps
+```
+
+Or run from source: replace `codex-observer ...` with `PYTHONPATH=src python3 -m codex_observer ...`.
+
+### Quick start
+
+```bash
+codex-observer scan                  # incremental scan (read-only; never touches ~/.codex)
+codex-observer status                # store status: events, parser version, sources
+codex-observer report --today        # today's overview
+codex-observer tool stats --today    # tool stats (completion / latency)
+codex-observer mcp stats --today     # MCP server/tool stats (success rate / error classes)
+codex-observer thread show <id>      # session timeline (id prefix supported)
+codex-observer events list --failed  # failures only
+```
+
+Exit codes: `0` ok · `1` fatal (broken config, unwritable store) · `2` completed with warnings (missing source, parse errors).
+
+### Configuration
+
+Defaults to `~/.config/codex-observer/config.toml` (override with `--config`). See [examples/config.toml](examples/config.toml): timezone, database path, source directories, and manual project name mappings.
+
+### Privacy
+
+Core design constraint — see [docs/PRIVACY.md](docs/PRIVACY.md) (Chinese):
+
+- Read-only on Codex logs; never writes to `~/.codex`
+- Content-blacklisted fields (`arguments`/`input`/`output`/`content`/`message`/…) are never stored
+- No absolute project paths anywhere (including incremental cursor snapshots); MCP failures record only the `Err` type signature (e.g. `Err:timeout`)
+- No network, no telemetry; `data purge --yes` wipes the observer store completely
+
+### Development
+
+```bash
+PYTHONPATH=src python3.11 -m unittest discover -s tests -t . -v
+```
+
+28 acceptance tests with code-generated, sanitized fixtures (F1-F9): incremental idempotency, file replacement, atomic rebuild, privacy assertions, and a performance anchor (83k-line full scan < 60s).
+
+### Status & non-goals
+
+Phase 1 (JSONL MVP) is complete. Planned: Phase 2 — `logs_2.sqlite` (retries / MCP connection lifecycle) and live watch; Phase 3 — Web UI.
+
+Non-goals: auto-clicking "continue", retrying Codex sessions, modifying Codex databases, cloud upload, team permissions, billing.
+
+## License
+
+[MIT](LICENSE) © codex-observer contributors
