@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Callable
 
 from .attribution import ProjectResolver
@@ -97,6 +98,9 @@ class WatchEngine:
         self.diag_inserted = 0
         self.events_inserted = 0
         self.level_counts: dict[str, int] = {}
+        self.last_tick_at: str | None = None
+        self.last_tick_ok: bool | None = None
+        self.last_warning: str | None = None
 
     # ---- 探测 ----
 
@@ -127,6 +131,7 @@ class WatchEngine:
 
     def tick(self) -> TickResult:
         self.ticks += 1
+        self.last_tick_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         result = TickResult(n=self.ticks)
         # 失败源不能被“指纹未变”永久抑制：下一 tick 必须重试。rollout
         # 启动时缺失时也在此重新探测，避免目录后来出现仍始终视为缺失。
@@ -135,6 +140,8 @@ class WatchEngine:
             self.source_dir, _ = self.cfg.probe_source_dirs()
         fp = self._fingerprint()
         if fp == self._fp and not retrying:
+            self.last_tick_ok = True
+            self.last_warning = None
             return result  # 无变化：不扫描不输出
         baseline = self._fp is None
         result.baseline = baseline
@@ -195,6 +202,8 @@ class WatchEngine:
             result.warning = warning
         result.recovered = warning is None and self._last_warning is not None
         self._last_warning = warning
+        self.last_warning = warning
+        self.last_tick_ok = warning is None
         return result
 
     # ---- 循环 ----

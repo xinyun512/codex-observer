@@ -33,8 +33,15 @@ class Config:
     archived_sessions: str = field(default_factory=lambda: _expand(DEFAULT_SOURCE))
     fallback_sessions: str = field(default_factory=lambda: _expand(FALLBACK_SOURCE))
     logs_db: str = field(default_factory=lambda: _expand(DEFAULT_LOGS_DB))  # Phase 2 补充源
+    recording_level: str = "metadata"
     projects: dict[str, str] = field(default_factory=dict)  # 规范化路径 -> 展示名
     config_path: str | None = None
+    # V3 配置（PRD-V3 §13）
+    recording_browser: str = "disabled"  # disabled | observed
+    recording_inventory: str = "enabled"  # enabled | disabled
+    sources_skills: list[str] = field(default_factory=list)
+    sources_plugins: list[str] = field(default_factory=list)
+    sources_browser_events: list[str] = field(default_factory=list)
 
     def probe_source_dirs(self) -> tuple[str | None, list[str]]:
         """按 MVP-SPEC §1 顺序探测主源与降级源。
@@ -70,6 +77,26 @@ def load_config(path: str | None = None) -> Config:
     if "retention_days" in data:
         cfg.retention_days = int(data["retention_days"])
 
+    recording = data.get("recording") or {}
+    if not isinstance(recording, dict):
+        raise ConfigError(f"配置文件损坏: {cfg_path}: [recording] 必须是表")
+    if "level" in recording:
+        level = str(recording["level"])
+        if level not in {"metadata", "sanitized"}:
+            raise ConfigError(f"配置文件损坏: {cfg_path}: recording.level 必须是 metadata 或 sanitized")
+        cfg.recording_level = level
+    # V3 配置
+    if "browser" in recording:
+        browser = str(recording["browser"])
+        if browser not in {"disabled", "observed"}:
+            raise ConfigError(f"配置文件损坏: {cfg_path}: recording.browser 必须是 disabled 或 observed")
+        cfg.recording_browser = browser
+    if "inventory" in recording:
+        inventory = str(recording["inventory"])
+        if inventory not in {"enabled", "disabled"}:
+            raise ConfigError(f"配置文件损坏: {cfg_path}: recording.inventory 必须是 enabled 或 disabled")
+        cfg.recording_inventory = inventory
+
     sources = data.get("sources") or {}
     if not isinstance(sources, dict):
         raise ConfigError(f"配置文件损坏: {cfg_path}: [sources] 必须是表")
@@ -79,6 +106,19 @@ def load_config(path: str | None = None) -> Config:
         cfg.fallback_sessions = _expand(str(sources["fallback_sessions"]))
     if "logs_db" in sources:
         cfg.logs_db = _expand(str(sources["logs_db"]))
+    # V3 自定义路径
+    if "skills" in sources:
+        if not isinstance(sources["skills"], list):
+            raise ConfigError(f"配置文件损坏: {cfg_path}: sources.skills 必须是列表")
+        cfg.sources_skills = [str(p) for p in sources["skills"]]
+    if "plugins" in sources:
+        if not isinstance(sources["plugins"], list):
+            raise ConfigError(f"配置文件损坏: {cfg_path}: sources.plugins 必须是列表")
+        cfg.sources_plugins = [str(p) for p in sources["plugins"]]
+    if "browser_events" in sources:
+        if not isinstance(sources["browser_events"], list):
+            raise ConfigError(f"配置文件损坏: {cfg_path}: sources.browser_events 必须是列表")
+        cfg.sources_browser_events = [str(p) for p in sources["browser_events"]]
 
     projects = data.get("projects") or {}
     if not isinstance(projects, dict):

@@ -47,6 +47,7 @@ pip install -e .          # 安装 CLI；零依赖，仅需 Python ≥ 3.11
 
 ```bash
 codex-observer scan                  # 扫描并增量入库（只读，不触碰 ~/.codex）
+codex-observer serve                 # 启动本地 Web 观测台（127.0.0.1:8787）
 codex-observer status                # 库状态：事件数、parser 版本、数据源
 codex-observer report --today        # 今日总览
 codex-observer tool stats --today    # 工具调用统计（完成率/耗时）
@@ -83,6 +84,7 @@ apply_patch  custom    12         0         100.0%      98ms   371ms
 | `scan [--full]` | 增量扫描；`--full` 原子重建 |
 | `watch [--interval SEC]` | 轮询增量扫描并滚动新诊断（tail -f 语义，Ctrl-C 退出） |
 | `status` | 数据库、版本、数据源状态 |
+| `analysis [--json]` | 个人任务、能力和失败链分析 |
 | `report --today \| --since ISO [--until ISO]` | 窗口总览（`--json` / `--markdown`） |
 | `project list` / `project show P` | 项目维度（P 支持 id 前缀或展示名） |
 | `thread show THREAD_ID` | 会话时间线与 raw_ref 回溯 |
@@ -91,6 +93,7 @@ apply_patch  custom    12         0         100.0%      98ms   371ms
 | `quality report` | 数据质量画像（源健康/游标延迟/未关联比例） |
 | `raw show SOURCE REF` | 脱敏元数据回溯（正文永不输出） |
 | `tool stats` / `mcp stats` | 工具 / MCP 统计（可按窗口、项目过滤） |
+| `serve [--port PORT]` | 本地任务工作台（任务、能力、诊断和执行活动） |
 | `events list [--type T] [--failed]` | 事件明细 |
 | `export --format json\|csv\|markdown` | 导出事件 |
 | `data list` / `data delete` / `data purge --yes` | observer 库的数据管理（不触碰 Codex 原始日志） |
@@ -108,6 +111,9 @@ database = "~/.local/share/codex-observer/observer.sqlite"
 [sources]
 archived_sessions = "~/.codex/archived_sessions"
 # logs_db = "~/.codex/logs_2.sqlite"   # Phase 2 诊断源（只读接入）
+
+[recording]
+level = "metadata"  # metadata（默认）或 sanitized
 
 [projects]
 # 手工映射优先于 Git 根探测：路径前缀 → 展示名
@@ -152,7 +158,7 @@ src/codex_observer/
 
 ### 状态与非目标
 
-Phase 1（JSONL MVP）已完成并封版。Phase 2 已封版：P2-A——`logs_2.sqlite` 只读适配器（`mode=ro&immutable=1`）、三元组增量游标、`scan --source`、诊断表与 raw_ref sqlite 分支（解析版本 0.4.0）；P2-B 已落地——重试/失败/超时/router 诊断规则与 `diagnostics list/show`，证据分 direct/inferred/unlinked 三级，关联失败不阻塞扫描、unlinked 不伪造归属；P2-C——`thread trace`（事件+诊断合并时间线，标注 dangling 与诊断挂点）、`quality report`（源健康/游标延迟/未关联比例）、`raw show`（仅输出无路径的脱敏元数据，正文永不输出）；P2-D 验收——真实库（588MB/84,734 行）双源全量 5.4s、增量 0.05s 幂等、源库零写入（详见 [DATA-SOURCES §9](docs/DATA-SOURCES.md)）。Phase 3 已封版——`watch` 轮询模式（stat 探测先行、新诊断终端滚动、源替换积压抑制、源暂不可读时即使指纹未变化也会重试、Ctrl-C 干净退出；真实源 10 分钟 soak：空转 tick 约 2ms、内存无增长、源库零写入，详见 [Phase 3 计划](docs/PHASE-3-PLAN.md) 与 [DATA-SOURCES §10](docs/DATA-SOURCES.md)）；本地 Web UI 留在 Phase 4（技术方向已锁定：stdlib 单页 + 浏览器轮询）。
+Phase 1（JSONL MVP）已完成并封版。Phase 2 已封版：P2-A——`logs_2.sqlite` 只读适配器（`mode=ro&immutable=1`）、三元组增量游标、`scan --source`、诊断表与 raw_ref sqlite 分支（解析版本 0.4.0）；P2-B 已落地——重试/失败/超时/router 诊断规则与 `diagnostics list/show`，证据分 direct/inferred/unlinked 三级，关联失败不阻塞扫描、unlinked 不伪造归属；P2-C——`thread trace`（事件+诊断合并时间线，标注 dangling 与诊断挂点）、`quality report`（源健康/游标延迟/未关联比例）、`raw show`（仅输出无路径的脱敏元数据，正文永不输出）；P2-D 验收——真实库（588MB/84,734 行）双源全量 5.4s、增量 0.05s 幂等、源库零写入（详见 [DATA-SOURCES §9](docs/DATA-SOURCES.md)）。Phase 3 已封版——`watch` 轮询模式（stat 探测先行、新诊断终端滚动、源替换积压抑制、源暂不可读时即使指纹未变化也会重试、Ctrl-C 干净退出；真实源 10 分钟 soak：空转 tick 约 2ms、内存无增长、源库零写入，详见 [Phase 3 计划](docs/PHASE-3-PLAN.md) 与 [DATA-SOURCES §10](docs/DATA-SOURCES.md)）；Phase 4 Web UI 已提供预览版：仅绑定 `127.0.0.1`，浏览器轮询，诊断等级服务端过滤与分页，线程时间线和脱敏诊断详情，窄屏布局已覆盖；完整封版验收仍需真实浏览器回归。
 
 MVP 不做：自动点击“继续”、重试 Codex 会话、修改 Codex 数据库、云端上传、团队权限与计费。
 
@@ -225,11 +231,11 @@ Core design constraint — see [docs/PRIVACY.md](docs/PRIVACY.md) (Chinese):
 PYTHONPATH=src python3.11 -m unittest discover -s tests -t . -v
 ```
 
-102 acceptance tests with code-generated, sanitized fixtures (F1-F9 rollouts plus a synthetic logs DB): Phase 1 covers incremental idempotency, file replacement, atomic rebuild, privacy assertions, and a performance anchor (83k-line full scan < 60s); Phase 2 adds the read-only adapter, triple-cursor rescans, diagnostic evidence levels and correlation, trace/quality/raw show, and output snapshot stability; Phase 3 covers watch polling, retry after unchanged-source failures, backlog suppression, and private output.
+111 acceptance tests with code-generated, sanitized fixtures (F1-F9 rollouts plus a synthetic logs DB): Phase 1 covers incremental idempotency, file replacement, atomic rebuild, privacy assertions, and a performance anchor (83k-line full scan < 60s); Phase 2 adds the read-only adapter, triple-cursor rescans, diagnostic evidence levels and correlation, trace/quality/raw show, and output snapshot stability; Phase 3 covers watch polling, retry after unchanged-source failures, backlog suppression, and private output; Phase 4 covers local API filtering, pagination, watch health projection, and V2 task/activity/search/analysis APIs.
 
 ### Status & non-goals
 
-Phase 1 (JSONL MVP) is complete. Phase 2 is complete: P2-A — a read-only `logs_2.sqlite` adapter (`mode=ro&immutable=1`), a stable triple cursor, `scan --source`, the diagnostics table, and the sqlite `raw_ref` branch (parser version 0.4.0). P2-B has landed — retry/failure/timeout/router diagnostic rules with `diagnostics list/show`, evidence graded direct/inferred/unlinked, failed correlation never blocks scanning, and unlinked rows never fake attribution. P2-C — `thread trace` (merged event+diagnostic timeline with dangling marks and diagnostic anchors), `quality report` (source health / cursor lag / unlinked ratio), and `raw show` (path-free redacted metadata only; body text is never printed). P2-D acceptance is complete — on the real 588MB / 84,734-row store, a two-source full scan takes 5.4s, incremental rescan 0.05s and idempotent, with zero writes to the source (see [DATA-SOURCES §9](docs/DATA-SOURCES.md)). Phase 3 is complete — a `watch` polling mode (stat-first probing, live terminal scrolling of new diagnostics, retry after unchanged-source failures, backlog suppression on source replacement, clean Ctrl-C exit; 10-minute soak on the real store: ~2ms idle ticks, flat memory, zero writes to the source; see the [Phase 3 plan](docs/PHASE-3-PLAN.md) and [DATA-SOURCES §10](docs/DATA-SOURCES.md)). The local Web UI remains Phase 4 (direction locked: stdlib single-page + browser polling).
+Phase 1 (JSONL MVP) is complete. Phase 2 is complete: P2-A — a read-only `logs_2.sqlite` adapter (`mode=ro&immutable=1`), a stable triple cursor, `scan --source`, the diagnostics table, and the sqlite `raw_ref` branch (parser version 0.4.0). P2-B has landed — retry/failure/timeout/router diagnostic rules with `diagnostics list/show`, evidence graded direct/inferred/unlinked, failed correlation never blocks scanning, and unlinked rows never fake attribution. P2-C — `thread trace` (merged event+diagnostic timeline with dangling marks and diagnostic anchors), `quality report` (source health / cursor lag / unlinked ratio), and `raw show` (path-free redacted metadata only; body text is never printed). P2-D acceptance is complete — on the real 588MB / 84,734-row store, a two-source full scan takes 5.4s, incremental rescan 0.05s and idempotent, with zero writes to the source (see [DATA-SOURCES §9](docs/DATA-SOURCES.md)). Phase 3 is complete — a `watch` polling mode (stat-first probing, live terminal scrolling of new diagnostics, retry after unchanged-source failures, backlog suppression on source replacement, clean Ctrl-C exit; 10-minute soak on the real store: ~2ms idle ticks, flat memory, zero writes to the source; see the [Phase 3 plan](docs/PHASE-3-PLAN.md) and [DATA-SOURCES §10](docs/DATA-SOURCES.md)). Phase 4 local Web UI is available as a preview with server-side diagnostic filtering/pagination, thread timelines, redacted diagnostic details, and narrow-screen layout; final browser acceptance remains.
 
 Non-goals: auto-clicking "continue", retrying Codex sessions, modifying Codex databases, cloud upload, team permissions, billing.
 

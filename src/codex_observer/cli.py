@@ -22,6 +22,7 @@ from .queries import (
     dangling_counts,
     events_list,
     mcp_stats,
+    personal_analysis,
     project_list,
     project_show,
     quality_report,
@@ -53,9 +54,9 @@ def _err(msg: str) -> None:
     print(f"codex-observer: {msg}", file=sys.stderr)
 
 
-def _bootstrap(args) -> tuple[Config, EventStore]:
+def _bootstrap(args, *, check_same_thread: bool = True) -> tuple[Config, EventStore]:
     cfg = load_config(getattr(args, "config", None))
-    store = EventStore(cfg.database)
+    store = EventStore(cfg.database, check_same_thread=check_same_thread)
     return cfg, store
 
 
@@ -552,6 +553,36 @@ def cmd_watch(args) -> int:
     return EXIT_OK
 
 
+def cmd_serve(args) -> int:
+    """Phase 4 预览版：本地 Web UI（仅 127.0.0.1），内嵌 watch 持续增量入库。"""
+    # serve 多线程共享单连接：serve 的全局锁串行化一切访问，故关闭 sqlite 线程检查
+    cfg, store = _bootstrap(args, check_same_thread=False)
+    versions = store.stored_parser_versions()
+    if versions and any(v != PARSER_VERSION for v in versions):
+        _err(
+            f"库内 parser_version={versions} 与当前 {PARSER_VERSION} 不一致；"
+            "请先 `scan --full` 重建（serve 不支持 --full）"
+        )
+        return EXIT_FATAL
+    try:
+        interval = float(args.interval)
+        if interval < MIN_INTERVAL:
+            raise ValueError
+        port = int(args.port)
+        if not (1 <= port <= 65535):
+            raise ValueError
+    except (TypeError, ValueError):
+        _err(f"--interval 需为 ≥{MIN_INTERVAL} 的秒数、--port 需为合法端口")
+        return EXIT_FATAL
+    source_dir, _ = cfg.probe_source_dirs()
+    from .serve import serve_forever  # 延迟 import 避免循环
+
+    return serve_forever(
+        store, cfg, port=port, interval=interval,
+        source=args.source, source_dir=source_dir,
+    )
+
+
 # ---- status ----
 
 
@@ -1029,6 +1060,23 @@ def cmd_data_purge(args) -> int:
     return EXIT_OK
 
 
+def cmd_analysis(args) -> int:
+    _cfg, store = _bootstrap(args)
+    data = personal_analysis(store)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print("个人分析")
+    for window in data["windows"]:
+        counts = ", ".join(f"{k}={v}" for k, v in sorted(window["by_status"].items())) or "无任务"
+        print(f"{window['name']}: {window['tasks']} 个任务（{counts}）")
+    if data["failure_chains"]:
+        print("需要关注:")
+        for row in data["failure_chains"]:
+            print(f"- {row['project_name']} {row['status']}: {row['failure_activity'] or row['last_action']}")
+    return EXIT_OK
+
+
 # ---- 入口 ----
 
 
@@ -1066,7 +1114,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--events", action="store_true", help="同时滚动新失败事件")
     p.add_argument("--no-color", action="store_true", help="关闭 ANSI 着色（另尊重 NO_COLOR）")
 
+    p = add("serve", cmd_serve, help="本地 Web UI 预览（127.0.0.1，内嵌 watch 持续入库）")
+    p.add_argument("--port", type=int, default=8787, help="监听端口（默认 8787，仅 127.0.0.1）")
+    p.add_argument("--interval", type=float, default=2.0, help="内嵌 watch 轮询间隔秒（默认 2.0）")
+    p.add_argument(
+        "--source",
+        choices=["all", "rollout", "logs"],
+        default="all",
+        help="数据源：all(默认) / rollout / logs",
+    )
+
     add("status", cmd_status)
+
+    p = add("analysis", cmd_analysis, help="个人任务、能力和失败链分析")
+    p.add_argument("--json", action="store_true")
 
     p = add("report", cmd_report)
     _window_args(p)

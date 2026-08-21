@@ -112,6 +112,19 @@ CREATE TABLE IF NOT EXISTS source_cursors (
   context_version TEXT NOT NULL,        -- 写入时的 parser_version
   updated_at TEXT NOT NULL
 );
+-- V3-A：数据源探测报告（PRD-V3 §4.2）
+CREATE TABLE IF NOT EXISTS source_probe_reports (
+  id TEXT PRIMARY KEY,
+  probe_id TEXT NOT NULL,        -- 探测批次 ID
+  category TEXT NOT NULL,        -- skills | plugins | browser_events
+  path_category TEXT NOT NULL,   -- primary | fallback | user_defined
+  status TEXT NOT NULL,          -- active | available | missing | unreadable
+  manifest_count INTEGER NOT NULL DEFAULT 0,
+  last_modified TEXT,            -- ISO-8601
+  probed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_probe_reports_category ON source_probe_reports(category, probed_at);
+CREATE INDEX IF NOT EXISTS idx_probe_reports_probe_id ON source_probe_reports(probe_id);
 """
 
 _EVENT_COLUMNS = (
@@ -128,13 +141,14 @@ def _now() -> str:
 
 
 class EventStore:
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, check_same_thread: bool = True):
+        """check_same_thread=False 仅供 serve 多线程模式使用（调用方必须外加锁串行化）。"""
         self.path = path
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         try:
-            self.conn = sqlite3.connect(path)
+            self.conn = sqlite3.connect(path, check_same_thread=check_same_thread)
         except sqlite3.Error as exc:
             raise StoreError(f"observer 库不可写: {path}: {exc}") from exc
         self.conn.row_factory = sqlite3.Row
@@ -497,8 +511,48 @@ class EventStore:
             for table in (
                 "events", "parse_errors", "scan_cursors",
                 "diagnostics", "source_cursors", "meta",
+                "source_probe_reports",
             ):
                 self.conn.execute(f"DELETE FROM {table}")
+
+    # ---- V3-A：数据源探测报告 ----
+
+    def insert_probe_report(self, report: "ProbeReport") -> str:
+        """插入探测报告，返回报告 ID。"""
+        import uuid
+        report_id = uuid.uuid4().hex
+        with self.atomic():
+            self.conn.execute(
+                "INSERT INTO source_probe_reports"
+                "(id, probe_id, category, path_category, status, manifest_count,"
+                " last_modified, probed_at) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    report_id,
+                    report.probe_id,
+                    report.category,
+                    report.path_category,
+                    report.status,
+                    report.manifest_count,
+                    report.last_modified,
+                    report.probed_at,
+                ),
+            )
+        return report_id
+
+    def get_latest_probe_report(self, category: str) -> sqlite3.Row | None:
+        """获取指定类别的最新探测报告。"""
+        return self.conn.execute(
+            "SELECT * FROM source_probe_reports WHERE category=?"
+            " ORDER BY probed_at DESC LIMIT 1",
+            (category,),
+        ).fetchone()
+
+    def get_probe_reports_by_probe_id(self, probe_id: str) -> list[sqlite3.Row]:
+        """获取指定批次的所有探测报告。"""
+        return self.conn.execute(
+            "SELECT * FROM source_probe_reports WHERE probe_id=? ORDER BY category",
+            (probe_id,),
+        ).fetchall()
 
     def db_size_bytes(self) -> int:
         try:

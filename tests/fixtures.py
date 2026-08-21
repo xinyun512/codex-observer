@@ -446,3 +446,77 @@ def f9_records(cwd: str) -> list[dict]:
         ),
         task_complete(4, "t-0001"),
     ]
+
+
+# ---- V3-A fixture：Skills/Plugins/Browser 探测脱敏样本 ----
+
+def v3_skill_manifest(name: str, version: str = "1.0.0", provider: str = "codex") -> dict:
+    """Skill manifest 脱敏样本（结构保真，内容为占位符）。"""
+    return {
+        "name": name,
+        "version": version,
+        "provider": provider,
+        "description": "<placeholder>",
+        "entry": "<placeholder>",
+        "capabilities": ["<placeholder>"],
+    }
+
+
+def v3_plugin_manifest(name: str, version: str = "1.0.0", provider: str = "codex") -> dict:
+    """Plugin manifest 脱敏样本（结构保真，内容为占位符）。"""
+    return {
+        "name": name,
+        "version": version,
+        "provider": provider,
+        "description": "<placeholder>",
+        "main": "<placeholder>",
+        "permissions": ["<placeholder>"],
+    }
+
+
+def v3_browser_event(action: str, domain: str = "example.com") -> dict:
+    """Browser 事件脱敏样本。"""
+    return {
+        "type": "browser_action",
+        "action": action,
+        "domain": domain,
+        "path": "/<placeholder>",
+        "timestamp": "2026-08-19T09:00:00.000Z",
+        "thread_id": "<placeholder>",
+        "turn_id": "<placeholder>",
+    }
+
+
+def write_skill_fixture(root: Path, skills: list[dict]) -> Path:
+    """创建 Skills 目录 fixture。"""
+    skills_dir = root / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    for skill in skills:
+        skill_dir = skills_dir / skill["name"]
+        skill_dir.mkdir(exist_ok=True)
+        manifest_path = skill_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(skill, ensure_ascii=False, indent=2))
+    return skills_dir
+
+
+def write_plugin_fixture(root: Path, plugins: list[dict]) -> Path:
+    """创建 Plugins 目录 fixture。"""
+    plugins_dir = root / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    for plugin in plugins:
+        plugin_dir = plugins_dir / plugin["name"]
+        plugin_dir.mkdir(exist_ok=True)
+        manifest_path = plugin_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(plugin, ensure_ascii=False, indent=2))
+    return plugins_dir
+
+
+def write_browser_events_fixture(root: Path, events: list[dict]) -> Path:
+    """创建 Browser 事件目录 fixture。"""
+    events_dir = root / "browser_events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    events_file = events_dir / "events.jsonl"
+    with open(events_file, "w", encoding="utf-8") as fh:
+        for event in events:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+    return events_dir

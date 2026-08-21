@@ -14,12 +14,22 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .model import iso_z, parse_timestamp
+from .model import iso_z, millis_between, parse_timestamp
 from .sources.logs import SOURCE_NAME as LOGS_SOURCE
 from .sources.logs import source_row_count
 from .store import EventStore
 
 MIN_DURATION_SAMPLES = 20
+TASK_STUCK_AFTER_SECONDS = 15 * 60
+
+_DIAG_LABELS = {
+    "retry_observed": "Codex 自动重试",
+    "failure_observed": "检测到失败",
+    "timeout_observed": "请求超时",
+    "router_error": "工具参数或路由处理失败",
+    "mcp_lifecycle": "MCP 服务生命周期线索",
+    "quality": "数据质量提示",
+}
 
 
 @dataclass
@@ -379,6 +389,325 @@ def _thread_diag_summary(store: EventStore, thread_id: str) -> dict:
         )
     }
     return {"total": sum(by_level.values()), "by_level": by_level}
+
+
+# ---- V2：任务与统一 Activity 投影 ----
+
+
+def _activity_label(row: dict) -> str:
+    if row["activity_type"] == "tool":
+        return f"工具：{row['activity_name'] or '未知工具'}"
+    if row["activity_type"] == "browser":
+        return f"浏览器工具：{row['activity_name'] or '未知操作'}"
+    if row["activity_type"] == "mcp":
+        return f"MCP：{row['activity_name'] or '未知调用'}"
+    return _DIAG_LABELS.get(row["activity_name"], row["activity_name"] or "诊断")
+
+
+def _is_browser_tool(name: str | None) -> bool:
+    """仅名称本身明确指向 browser 的调用才归为 browser，避免推断。"""
+    if not name:
+        return False
+    token = name.lower()
+    return (token == "browser" or token.startswith("browser.") or
+            token.startswith("browser_") or token.startswith("browser:"))
+
+
+def _raw_event_ref(row) -> dict:
+    return {
+        "source": row["source"],
+        "file": row["raw_file"],
+        "line": row["raw_line"],
+    }
+
+
+def activities_for_thread(store: EventStore, ref: str) -> list[dict] | None:
+    """线程的可重建执行活动。
+
+    当前 rollout 源没有稳定的 Skill/Plugin 生命周期字段，因此此投影只产出
+    能直接证实的 tool/browser/mcp/diagnostic，不以名称猜测 Skill 或 Plugin。
+    """
+    thread_id = _find_thread_id(store, ref)
+    if thread_id is None:
+        return None
+    events = store.query(
+        "SELECT * FROM events WHERE thread_id=? AND event_type IN "
+        "('tool_call_started', 'tool_call_finished', 'mcp_call_finished') "
+        "ORDER BY timestamp, raw_file, raw_line",
+        (thread_id,),
+    )
+    starts = {
+        (r["pair_scope"], r["call_id"]): r
+        for r in events if r["event_type"] == "tool_call_started"
+    }
+    activities: list[dict] = []
+    finished = {
+        (r["pair_scope"], r["call_id"])
+        for r in events if r["event_type"] == "tool_call_finished"
+    }
+    for row in events:
+        if row["event_type"] == "tool_call_started" and (row["pair_scope"], row["call_id"]) in finished:
+            continue
+        if row["event_type"].startswith("tool_call"):
+            start = starts.get((row["pair_scope"], row["call_id"]))
+            name = row["tool_name"] or (start["tool_name"] if start else None)
+            kind = "browser" if _is_browser_tool(name) else "tool"
+            status = "dangling" if row["event_type"] == "tool_call_started" else row["status"]
+            item = {
+                "id": f"event:{row['id']}", "session_id": None, "thread_id": thread_id,
+                "turn_id": row["turn_id"],
+                "parent_id": f"turn:{thread_id}:{row['turn_id']}" if row["turn_id"] else None,
+                "activity_type": kind, "activity_name": name,
+                "provider": row["tool_kind"], "status": status,
+                "started_at": start["timestamp"] if start else row["timestamp"],
+                "finished_at": row["timestamp"] if row["event_type"] == "tool_call_finished" else None,
+                "duration_ms": row["duration_ms"], "project_id": row["project_id"],
+                "project_name": row["project_name"], "evidence_level": "direct",
+                "source_ref": _raw_event_ref(row),
+                "metadata": {"tool_kind": row["tool_kind"], "call_id": row["call_id"]},
+            }
+        else:
+            item = {
+                "id": f"event:{row['id']}", "session_id": None, "thread_id": thread_id,
+                "turn_id": row["turn_id"],
+                "parent_id": f"turn:{thread_id}:{row['turn_id']}" if row["turn_id"] else None,
+                "activity_type": "mcp", "activity_name": "/".join(
+                    p for p in (row["mcp_server"], row["mcp_tool"]) if p
+                ) or None,
+                "provider": row["mcp_server"], "status": row["status"],
+                "started_at": row["timestamp"], "finished_at": row["timestamp"],
+                "duration_ms": row["duration_ms"], "project_id": row["project_id"],
+                "project_name": row["project_name"], "evidence_level": "direct",
+                "source_ref": _raw_event_ref(row),
+                "metadata": {"server": row["mcp_server"], "tool": row["mcp_tool"],
+                             "error_class": row["error_class"]},
+            }
+        item["label"] = _activity_label(item)
+        activities.append(item)
+    for row in store.query(
+        "SELECT * FROM diagnostics WHERE thread_id=? ORDER BY timestamp, id", (thread_id,)
+    ):
+        raw_ref = json.loads(row["raw_ref"])
+        item = {
+            "id": f"diagnostic:{row['id']}", "session_id": None, "thread_id": thread_id,
+            "turn_id": row["turn_id"],
+            "parent_id": f"turn:{thread_id}:{row['turn_id']}" if row["turn_id"] else None,
+            "activity_type": "diagnostic", "activity_name": row["diagnostic_kind"],
+            "provider": None, "status": row["status"], "started_at": row["timestamp"],
+            "finished_at": None, "duration_ms": None, "project_id": row["project_id"],
+            "project_name": row["project_name"], "evidence_level": row["evidence_level"],
+            "source_ref": raw_ref,
+            "metadata": {"diagnostic_code": row["diagnostic_code"],
+                         "retry_index": row["retry_index"],
+                         "candidate_count": row["candidate_count"]},
+        }
+        item["label"] = _activity_label(item)
+        activities.append(item)
+    return sorted(activities, key=lambda a: (a["started_at"] or "", a["id"]))
+
+
+def _task_status(store: EventStore, thread_id: str, last_ts: str) -> tuple[str, str | None]:
+    turns = store.query(
+        "SELECT s.turn_id, s.timestamp AS started, f.status AS finished_status, f.timestamp AS finished "
+        "FROM events s LEFT JOIN events f ON f.event_type='turn_finished' "
+        "AND f.pair_scope=s.pair_scope AND f.turn_id=s.turn_id "
+        "WHERE s.thread_id=? AND s.event_type='turn_started' ORDER BY s.timestamp DESC",
+        (thread_id,),
+    )
+    if turns:
+        latest = turns[0]
+        if latest["finished_status"] == "cancelled":
+            return "cancelled", None
+        if latest["finished_status"] == "success":
+            return "completed", None
+        if latest["finished_status"] is None:
+            parsed = parse_timestamp(last_ts)
+            if parsed and (datetime.now(timezone.utc) - parsed[0]).total_seconds() > TASK_STUCK_AFTER_SECONDS:
+                return "possible_stuck", "回合未结束，且超过 15 分钟无新活动"
+            return "running", None
+    failed = store.query(
+        "SELECT 1 FROM events WHERE thread_id=? AND status IN ('failed', 'timeout') LIMIT 1", (thread_id,)
+    )
+    return ("failed", None) if failed else ("unknown", None)
+
+
+def task_list(store: EventStore, *, project_id: str | None = None, status: str | None = None,
+              since: str | None = None, until: str | None = None,
+              sort: str = "attention", limit: int = 20, offset: int = 0) -> dict:
+    """以 thread 为底层键的个人任务摘要，所有字段由现有事实可重建。"""
+    clauses, params = ["thread_id IS NOT NULL"], []
+    if project_id:
+        clauses.append("project_id=?")
+        params.append(project_id)
+    if since:
+        clauses.append("timestamp>=?")
+        params.append(since)
+    if until:
+        clauses.append("timestamp<?")
+        params.append(until)
+    rows = store.query(
+        "SELECT thread_id, MAX(project_id) AS project_id, MAX(project_name) AS project_name, "
+        "MIN(timestamp) AS first_seen, MAX(timestamp) AS last_seen, COUNT(*) AS events, "
+        "SUM(CASE WHEN event_type='tool_call_finished' THEN 1 ELSE 0 END) AS tool_calls, "
+        "SUM(CASE WHEN event_type='tool_call_started' THEN 1 ELSE 0 END) AS tool_started, "
+        "SUM(CASE WHEN event_type='mcp_call_finished' THEN 1 ELSE 0 END) AS mcp_calls, "
+        "SUM(CASE WHEN event_type='mcp_call_finished' AND status IN ('failed', 'timeout') THEN 1 ELSE 0 END) AS failed_calls "
+        f"FROM events WHERE {' AND '.join(clauses)} GROUP BY thread_id",
+        tuple(params),
+    )
+    tasks = []
+    for row in rows:
+        diag = store.query(
+            "SELECT diagnostic_kind, COUNT(*) AS n FROM diagnostics WHERE thread_id=? GROUP BY diagnostic_kind",
+            (row["thread_id"],),
+        )
+        diagnostics = {d["diagnostic_kind"]: d["n"] for d in diag}
+        task_status, reason = _task_status(store, row["thread_id"], row["last_seen"])
+        if status and task_status != status:
+            continue
+        activities = activities_for_thread(store, row["thread_id"]) or []
+        last_activity = activities[-1] if activities else None
+        dangling = max(0, (row["tool_started"] or 0) - (row["tool_calls"] or 0))
+        attention = (
+            100 if task_status == "possible_stuck" else 0
+        ) + (80 if task_status == "failed" else 0) + (row["failed_calls"] or 0) * 10 + \
+            diagnostics.get("failure_observed", 0) * 8 + diagnostics.get("timeout_observed", 0) * 8 + \
+            diagnostics.get("router_error", 0) * 6 + diagnostics.get("retry_observed", 0) + dangling * 5
+        tasks.append({
+            "thread_id": row["thread_id"], "project_id": row["project_id"],
+            "project_name": row["project_name"] or "unknown", "status": task_status,
+            "status_reason": reason, "first_seen": row["first_seen"], "last_seen": row["last_seen"],
+            "duration_ms": millis_between(row["first_seen"], row["last_seen"]), "events": row["events"],
+            "tool_calls": row["tool_calls"] or 0, "mcp_calls": row["mcp_calls"] or 0,
+            "failed_calls": row["failed_calls"] or 0, "tool_dangling": dangling,
+            "diagnostics": diagnostics, "recent_action": last_activity["label"] if last_activity else "暂无可读动作",
+            "recent_activity_type": last_activity["activity_type"] if last_activity else None,
+            "attention": attention,
+        })
+    if sort == "recent":
+        tasks.sort(key=lambda t: t["last_seen"], reverse=True)
+    elif sort == "duration":
+        tasks.sort(key=lambda t: t["duration_ms"] or 0, reverse=True)
+    elif sort == "diagnostics":
+        tasks.sort(key=lambda t: (sum(t["diagnostics"].values()), t["last_seen"]), reverse=True)
+    else:
+        tasks.sort(key=lambda t: (t["attention"], t["last_seen"]), reverse=True)
+    total = len(tasks)
+    return {"rows": tasks[offset:offset + limit], "total": total,
+            "offset": offset, "limit": limit, "has_more": offset + limit < total}
+
+
+def task_show(store: EventStore, ref: str) -> dict | None:
+    thread_id = _find_thread_id(store, ref)
+    if thread_id is None:
+        return None
+    base = task_list(store, limit=10000, sort="recent")
+    task = next((row for row in base["rows"] if row["thread_id"] == thread_id), None)
+    if task is None:
+        return None
+    thread = thread_show(store, task["thread_id"])
+    activities = activities_for_thread(store, task["thread_id"]) or []
+    return {**task, "turns": thread["turns"], "activities": activities,
+            "diagnostics_summary": thread["diagnostics"],
+            "evidence_summary": {
+                level: sum(1 for a in activities if a["evidence_level"] == level)
+                for level in ("direct", "inferred", "unlinked")
+            }}
+
+
+def capability_stats(store: EventStore, *, since: str | None = None, until: str | None = None) -> list[dict]:
+    """按可确认 Activity 聚合；当前没有 Skill/Plugin 直接证据时不造数据。"""
+    tasks = task_list(store, since=since, until=until, limit=100000, sort="recent")["rows"]
+    grouped: dict[tuple[str, str | None, str | None], dict] = {}
+    for task in tasks:
+        for activity in activities_for_thread(store, task["thread_id"]) or []:
+            if activity["activity_type"] == "diagnostic":
+                continue
+            key = (activity["activity_type"], activity["activity_name"], activity["provider"])
+            item = grouped.setdefault(key, {"activity_type": key[0], "activity_name": key[1],
+                                             "provider": key[2], "total": 0, "success": 0,
+                                             "failed": 0, "dangling": 0, "duration_ms": 0,
+                                             "duration_count": 0, "last_seen": None})
+            item["total"] += 1
+            if activity["status"] == "success": item["success"] += 1
+            if activity["status"] in ("failed", "timeout"): item["failed"] += 1
+            if activity["status"] == "dangling": item["dangling"] += 1
+            if activity["duration_ms"] is not None:
+                item["duration_ms"] += activity["duration_ms"]
+                item["duration_count"] += 1
+            item["last_seen"] = max(item["last_seen"] or "", activity["started_at"] or "")
+    out = []
+    for item in grouped.values():
+        duration_total = item.pop("duration_ms")
+        duration_count = item.pop("duration_count")
+        item["avg_duration_ms"] = round(duration_total / duration_count) if duration_count else None
+        out.append(item)
+    return sorted(out, key=lambda r: (-r["total"], r["activity_type"], r["activity_name"] or ""))
+
+
+def search_metadata(store: EventStore, query: str, *, limit: int = 50) -> dict:
+    """搜索白名单元数据；永远不搜索 prompt、参数、正文或原始日志内容。"""
+    needle = query.strip()
+    if not needle:
+        return {"query": "", "rows": [], "total": 0, "limit": limit}
+    pattern = f"%{needle}%"
+    event_rows = store.query(
+        "SELECT timestamp, project_id, project_name, thread_id, turn_id, event_type, "
+        "tool_name, mcp_server, mcp_tool, status FROM events WHERE "
+        "project_id LIKE ? OR project_name LIKE ? OR thread_id LIKE ? OR turn_id LIKE ? "
+        "OR tool_name LIKE ? OR mcp_server LIKE ? OR mcp_tool LIKE ? ORDER BY timestamp DESC LIMIT ?",
+        (pattern, pattern, pattern, pattern, pattern, pattern, pattern, limit),
+    )
+    diag_rows = store.query(
+        "SELECT timestamp, project_id, project_name, thread_id, turn_id, diagnostic_kind, "
+        "diagnostic_code, evidence_level, status FROM diagnostics WHERE "
+        "project_id LIKE ? OR project_name LIKE ? OR thread_id LIKE ? OR turn_id LIKE ? "
+        "OR diagnostic_kind LIKE ? OR diagnostic_code LIKE ? ORDER BY timestamp DESC LIMIT ?",
+        (pattern, pattern, pattern, pattern, pattern, pattern, limit),
+    )
+    rows = [
+        {"kind": "event", "timestamp": r["timestamp"], "project_id": r["project_id"],
+         "project_name": r["project_name"], "thread_id": r["thread_id"], "turn_id": r["turn_id"],
+         "event_type": r["event_type"], "activity_name": r["tool_name"] or
+         (f"{r['mcp_server']}/{r['mcp_tool']}" if r["mcp_server"] or r["mcp_tool"] else None),
+         "status": r["status"]}
+        for r in event_rows
+    ] + [
+        {"kind": "diagnostic", "timestamp": r["timestamp"], "project_id": r["project_id"],
+         "project_name": r["project_name"], "thread_id": r["thread_id"], "turn_id": r["turn_id"],
+         "diagnostic_kind": r["diagnostic_kind"], "diagnostic_code": r["diagnostic_code"],
+         "evidence_level": r["evidence_level"], "status": r["status"]}
+        for r in diag_rows
+    ]
+    rows.sort(key=lambda r: (r["timestamp"] or ""), reverse=True)
+    return {"query": needle, "rows": rows[:limit], "total": len(rows[:limit]), "limit": limit}
+
+
+def personal_analysis(store: EventStore, *, now: datetime | None = None) -> dict:
+    """个人复盘摘要：固定窗口、任务状态、能力和失败前动作。"""
+    now = now or datetime.now(timezone.utc)
+    windows = []
+    for name, delta in (("today", timedelta(days=1)), ("7d", timedelta(days=7))):
+        since = iso_z(now - delta)
+        tasks = task_list(store, since=since, sort="recent", limit=100000)["rows"]
+        by_status = {}
+        for task in tasks:
+            by_status[task["status"]] = by_status.get(task["status"], 0) + 1
+        windows.append({"name": name, "since": since, "tasks": len(tasks), "by_status": by_status,
+                       "capabilities": capability_stats(store, since=since)[:20]})
+    failures = []
+    for task in task_list(store, sort="attention", limit=100000)["rows"]:
+        if task["status"] not in {"failed", "possible_stuck"} and not task["failed_calls"]:
+            continue
+        detail = task_show(store, task["thread_id"])
+        if not detail:
+            continue
+        acts = detail["activities"]
+        bad = next((a for a in reversed(acts) if a["status"] in {"failed", "timeout", "dangling"}), None)
+        failures.append({"thread_id": task["thread_id"], "project_name": task["project_name"],
+                         "status": task["status"], "last_action": task["recent_action"],
+                         "failure_activity": bad["label"] if bad else None})
+    return {"windows": windows, "failure_chains": failures[:20]}
 
 
 # ---- P2-C：调用链（thread trace） ----
