@@ -1,0 +1,14 @@
+.DS_Store
+.venv/
+node_modules/
+dist/
+build/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+.tmp-real/
+__pycache__/
+*.egg-info/
+/docs
+

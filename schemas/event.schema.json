@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/codex-observer/codex-observer/schema/event.schema.json",
+  "title": "Codex Observer Event",
+  "type": "object",
+  "required": ["id", "timestamp", "source", "event_type", "status", "confidence", "parser_version", "timestamp_confidence"],
+  "properties": {
+    "id": {"type": "string"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "source": {"type": "string"},
+    "project_id": {"type": ["string", "null"]},
+    "project_name": {"type": ["string", "null"]},
+    "thread_id": {"type": ["string", "null"]},
+    "turn_id": {"type": ["string", "null"]},
+    "call_id": {"type": ["string", "null"]},
+    "event_type": {"type": "string"},
+    "tool_name": {"type": ["string", "null"]},
+    "tool_kind": {"enum": ["function", "custom", "mcp", null]},
+    "mcp_server": {"type": ["string", "null"]},
+    "mcp_tool": {"type": ["string", "null"]},
+    "status": {"enum": ["success", "failed", "timeout", "cancelled", "waiting_approval", "waiting_user", "unknown"]},
+    "duration_ms": {"type": ["integer", "null"], "minimum": 0},
+    "error_class": {"type": ["string", "null"]},
+    "retry_of": {"type": ["string", "null"]},
+    "retry_index": {"type": "integer", "minimum": 0},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    "parser_version": {"type": "string"},
+    "timestamp_confidence": {"enum": ["high", "low"]},
+    "raw_ref": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": ["source", "kind", "file", "line"],
+          "properties": {
+            "source": {"const": "rollout"},
+            "kind": {"const": "jsonl"},
+            "file": {"type": "string", "pattern": "^[^/\\\\]+$"},
+            "line": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": false
+}

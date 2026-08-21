@@ -1,0 +1,12 @@
+# Copy to ~/.config/codex-observer/config.toml
+
+timezone = "Asia/Shanghai"
+database = "~/.local/share/codex-observer/observer.sqlite"
+retention_days = 180
+
+[sources]
+archived_sessions = "~/.codex/archived_sessions"
+
+[projects]
+# Map a project path to a stable display name.
+# "/absolute/path/to/project" = "project-name"

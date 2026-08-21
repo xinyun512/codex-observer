@@ -1,0 +1,85 @@
+"""配置加载：TOML（Python 3.11 标准库 tomllib），零第三方依赖。
+
+默认路径 ~/.config/codex-observer/config.toml；缺失时使用默认值，
+损坏时抛 ConfigError（CLI 转为退出码 1）。
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+
+DEFAULT_CONFIG_PATH = "~/.config/codex-observer/config.toml"
+DEFAULT_DATABASE = "~/.local/share/codex-observer/observer.sqlite"
+DEFAULT_SOURCE = "~/.codex/archived_sessions"
+FALLBACK_SOURCE = "~/.codex/sqlite/archived_sessions"
+
+
+class ConfigError(Exception):
+    """配置损坏或不可读。"""
+
+
+def _expand(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(path))
+
+
+@dataclass
+class Config:
+    timezone: str = "UTC"
+    database: str = field(default_factory=lambda: _expand(DEFAULT_DATABASE))
+    retention_days: int = 180
+    archived_sessions: str = field(default_factory=lambda: _expand(DEFAULT_SOURCE))
+    fallback_sessions: str = field(default_factory=lambda: _expand(FALLBACK_SOURCE))
+    projects: dict[str, str] = field(default_factory=dict)  # 规范化路径 -> 展示名
+    config_path: str | None = None
+
+    def probe_source_dirs(self) -> tuple[str | None, list[str]]:
+        """按 MVP-SPEC §1 顺序探测主源与降级源。
+
+        返回 (可用目录或 None, 探测过的路径列表)。
+        """
+        probed = [self.archived_sessions, self.fallback_sessions]
+        for d in probed:
+            if os.path.isdir(d):
+                return d, probed
+        return None, probed
+
+
+def load_config(path: str | None = None) -> Config:
+    cfg = Config()
+    cfg_path = _expand(path or DEFAULT_CONFIG_PATH)
+    if not os.path.exists(cfg_path):
+        if path is not None:
+            raise ConfigError(f"配置文件不存在: {cfg_path}")
+        return cfg
+    try:
+        with open(cfg_path, "rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"配置文件损坏: {cfg_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"配置文件损坏: {cfg_path}: 顶层必须是表")
+
+    if "timezone" in data:
+        cfg.timezone = str(data["timezone"])
+    if "database" in data:
+        cfg.database = _expand(str(data["database"]))
+    if "retention_days" in data:
+        cfg.retention_days = int(data["retention_days"])
+
+    sources = data.get("sources") or {}
+    if not isinstance(sources, dict):
+        raise ConfigError(f"配置文件损坏: {cfg_path}: [sources] 必须是表")
+    if "archived_sessions" in sources:
+        cfg.archived_sessions = _expand(str(sources["archived_sessions"]))
+    if "fallback_sessions" in sources:
+        cfg.fallback_sessions = _expand(str(sources["fallback_sessions"]))
+
+    projects = data.get("projects") or {}
+    if not isinstance(projects, dict):
+        raise ConfigError(f"配置文件损坏: {cfg_path}: [projects] 必须是表")
+    cfg.projects = {os.path.normpath(_expand(k)): str(v) for k, v in projects.items()}
+
+    cfg.config_path = cfg_path
+    return cfg
