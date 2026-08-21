@@ -1216,6 +1216,78 @@ def cmd_analysis(args) -> int:
     return EXIT_OK
 
 
+# ---- V3-D: analytics / quality ----
+
+
+def cmd_analytics_trends(args) -> int:
+    """趋势分析。"""
+    from .queries import analytics_trends
+    _cfg, store = _bootstrap(args)
+    data = analytics_trends(
+        store,
+        since=args.since,
+        until=args.until,
+        group_by=args.group_by,
+    )
+    if args.json:
+        print(json.dumps({
+            "meta": {"since": args.since, "until": args.until, "group_by": args.group_by},
+            "data": data,
+        }, ensure_ascii=False, indent=2))
+    else:
+        if not data:
+            print("no data in range")
+            return EXIT_OK
+        print(f"trends by {args.group_by}:")
+        for row in data:
+            rate = f"{row['success_rate']:.0%}" if row['success_rate'] else "-"
+            print(f"  {row['group_name']}: {row['task_count']} tasks, "
+                  f"success {rate}, retries {row['retry_count']}")
+    return EXIT_OK
+
+
+def cmd_analytics_failures(args) -> int:
+    """失败链分析。"""
+    from .queries import analytics_failures
+    _cfg, store = _bootstrap(args)
+    data = analytics_failures(store, since=args.since, until=args.until)
+    if args.json:
+        print(json.dumps({
+            "meta": {"since": args.since, "until": args.until, "total_failures": len(data)},
+            "data": data,
+        }, ensure_ascii=False, indent=2))
+    else:
+        if not data:
+            print("no failures in range")
+            return EXIT_OK
+        print(f"failures: {len(data)}")
+        for row in data:
+            last = row["last_activity"]
+            last_str = f"{last['type']}:{last['name']}" if last else "-"
+            print(f"  {row['project_name']}: {row['task_id'][:8]}... last={last_str}")
+    return EXIT_OK
+
+
+def cmd_quality_compatibility(args) -> int:
+    """解析器兼容性报告。"""
+    from .queries import parser_compatibility
+    _cfg, store = _bootstrap(args)
+    data = parser_compatibility(store)
+    if args.json:
+        print(json.dumps({
+            "meta": {"current_parser_version": PARSER_VERSION},
+            "data": data,
+        }, ensure_ascii=False, indent=2))
+    else:
+        print(f"parser_version: {PARSER_VERSION}")
+        print(f"known_types: {len(data['known_types'])}")
+        if data['unknown_types']:
+            print(f"unknown_types: {', '.join(data['unknown_types'])}")
+        for rec in data['recommendations']:
+            print(f"  recommendation: {rec}")
+    return EXIT_OK
+
+
 # ---- 入口 ----
 
 
@@ -1289,6 +1361,36 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("analysis", cmd_analysis, help="个人任务、能力和失败链分析")
     p.add_argument("--json", action="store_true")
 
+    p = add("analytics", None, help="V3 趋势与失败链分析")
+    asub = p.add_subparsers(dest="sub", required=True)
+    at = asub.add_parser("trends", help="趋势分析")
+    at.add_argument("--since", help="ISO 日期或日期时间")
+    at.add_argument("--until", help="ISO 日期或日期时间")
+    at.add_argument("--group-by", choices=["project", "capability", "status"],
+                    default="project", help="分组维度")
+    at.add_argument("--json", action="store_true")
+    _add_config(at)
+    at.set_defaults(fn=cmd_analytics_trends)
+    af = asub.add_parser("failures", help="失败链分析")
+    af.add_argument("--since", help="ISO 日期或日期时间")
+    af.add_argument("--until", help="ISO 日期或日期时间")
+    af.add_argument("--json", action="store_true")
+    _add_config(af)
+    af.set_defaults(fn=cmd_analytics_failures)
+
+    p = add("quality", None, help="数据质量与兼容性")
+    qsub = p.add_subparsers(dest="sub", required=True)
+    qr = qsub.add_parser("report", help="源健康/游标延迟/parse error/dangling/未关联诊断")
+    qg = qr.add_mutually_exclusive_group()
+    qg.add_argument("--json", action="store_true")
+    qg.add_argument("--markdown", action="store_true")
+    _add_config(qr)
+    qr.set_defaults(fn=cmd_quality_report)
+    qc = qsub.add_parser("compatibility", help="解析器兼容性报告")
+    qc.add_argument("--json", action="store_true")
+    _add_config(qc)
+    qc.set_defaults(fn=cmd_quality_compatibility)
+
     p = add("report", cmd_report)
     _window_args(p)
     g = p.add_mutually_exclusive_group()
@@ -1356,15 +1458,6 @@ def build_parser() -> argparse.ArgumentParser:
     dgs.add_argument("--json", action="store_true")
     _add_config(dgs)
     dgs.set_defaults(fn=cmd_diagnostics_show)
-
-    p = add("quality", None)
-    qsub = p.add_subparsers(dest="sub", required=True)
-    qr = qsub.add_parser("report", help="源健康/游标延迟/parse error/dangling/未关联诊断")
-    qg = qr.add_mutually_exclusive_group()
-    qg.add_argument("--json", action="store_true")
-    qg.add_argument("--markdown", action="store_true")
-    _add_config(qr)
-    qr.set_defaults(fn=cmd_quality_report)
 
     p = add("raw", None)
     rsub = p.add_subparsers(dest="sub", required=True)

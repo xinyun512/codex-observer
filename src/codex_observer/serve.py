@@ -9,17 +9,35 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import PARSER_VERSION
-from .queries import capability_stats, personal_analysis, search_metadata, task_list, task_show, thread_show
+from .queries import (
+    analytics_failures,
+    analytics_trends,
+    capability_stats,
+    diagnostics_quality,
+    parser_compatibility,
+    personal_analysis,
+    search_metadata,
+    task_graph,
+    task_list,
+    task_show,
+    thread_show,
+)
 from .watch import WatchEngine
 
 DEFAULT_PORT = 8787
 _LEVELS = {"direct", "inferred", "unlinked"}
 _TASK_STATUSES = {"running", "completed", "failed", "cancelled", "possible_stuck", "unknown"}
 _TASK_SORTS = {"recent", "attention", "diagnostics", "duration"}
+
+
+def _now_iso() -> str:
+    dt = datetime.now(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 _PAGE = """<!doctype html>
 <html lang="zh">
@@ -661,6 +679,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(data)
             return
         if url.path.startswith("/api/task/"):
+            # /api/task/<id>/graph 或 /api/task/<id>
+            parts = url.path.rsplit("/", 2)
+            if len(parts) == 3 and parts[-1] == "graph":
+                tid = parts[-2]
+                with srv.lock:
+                    data = task_graph(srv.store, tid)
+                if data is None:
+                    self._send(404, b"not found", "text/plain")
+                    return
+                self._json({"meta": {"thread_id": tid}, "data": data})
+                return
             tid = url.path.rsplit("/", 1)[-1]
             with srv.lock:
                 data = task_show(srv.store, tid)
@@ -668,6 +697,84 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(404, b"not found", "text/plain")
                 return
             self._json(data)
+            return
+        if url.path == "/api/capabilities/inventory":
+            try:
+                limit = min(max(int(qs.get("limit", ["50"])[0] or 50), 1), 200)
+                offset = max(int(qs.get("offset", ["0"])[0] or 0), 0)
+            except ValueError:
+                self._send(400, b"invalid pagination", "text/plain")
+                return
+            with srv.lock:
+                rows = srv.store.capability_list(
+                    capability_type=qs.get("type", [None])[0],
+                    provider=qs.get("provider", [None])[0],
+                    usage_status=qs.get("usage_status", [None])[0],
+                    limit=limit,
+                    offset=offset,
+                )
+                total = srv.store.capability_count(
+                    capability_type=qs.get("type", [None])[0],
+                    provider=qs.get("provider", [None])[0],
+                    usage_status=qs.get("usage_status", [None])[0],
+                )
+            self._json({
+                "meta": {"total": total, "limit": limit, "offset": offset},
+                "data": [dict(r) for r in rows],
+            })
+            return
+        if url.path == "/api/analytics/trends":
+            group_by = qs.get("group_by", ["project"])[0]
+            if group_by not in ("project", "capability", "status"):
+                self._send(400, b"invalid group_by", "text/plain")
+                return
+            with srv.lock:
+                data = analytics_trends(
+                    srv.store,
+                    since=qs.get("since", [None])[0],
+                    until=qs.get("until", [None])[0],
+                    group_by=group_by,
+                )
+            self._json({
+                "meta": {
+                    "since": qs.get("since", [None])[0],
+                    "until": qs.get("until", [None])[0],
+                    "group_by": group_by,
+                },
+                "data": data,
+            })
+            return
+        if url.path == "/api/analytics/failures":
+            with srv.lock:
+                data = analytics_failures(
+                    srv.store,
+                    since=qs.get("since", [None])[0],
+                    until=qs.get("until", [None])[0],
+                )
+            self._json({
+                "meta": {
+                    "since": qs.get("since", [None])[0],
+                    "until": qs.get("until", [None])[0],
+                    "total_failures": len(data),
+                },
+                "data": data,
+            })
+            return
+        if url.path == "/api/diagnostics/quality":
+            with srv.lock:
+                data = diagnostics_quality(srv.store)
+            self._json({"meta": {"generated_at": _now_iso()}, "data": data})
+            return
+        if url.path == "/api/parser/compatibility":
+            with srv.lock:
+                data = parser_compatibility(srv.store)
+            self._json({
+                "meta": {
+                    "current_parser_version": PARSER_VERSION,
+                    "checked_at": _now_iso(),
+                },
+                "data": data,
+            })
             return
         if url.path == "/api/capabilities":
             with srv.lock:

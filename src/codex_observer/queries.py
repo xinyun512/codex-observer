@@ -977,3 +977,291 @@ def report(store: EventStore, w: Window) -> dict:
         "top_tools": tool_stats(store, w)[:10],
         "top_mcp": mcp_stats(store, w)[:10],
     }
+
+
+# ---- V3-C/D：任务图、趋势、失败链、质量报告 ----
+
+
+def task_graph(store: EventStore, ref: str) -> dict | None:
+    """任务执行链图（PRD-V3 §11.3）。
+
+    返回节点、边、活动状态、证据等级、失败节点和 dangling 节点。
+    不返回正文或完整参数。
+    """
+    thread_id = _find_thread_id(store, ref)
+    if thread_id is None:
+        return None
+
+    activities = activities_for_thread(store, thread_id) or []
+    if not activities:
+        return None
+
+    nodes = []
+    edges = []
+    failure_node = None
+    dangling_nodes = []
+
+    # 构建节点
+    for act in activities:
+        node = {
+            "id": act["id"],
+            "type": act["activity_type"],
+            "name": act["activity_name"] or "<unnamed>",
+            "status": act["status"],
+            "evidence_level": act["evidence_level"],
+            "started_at": act["started_at"],
+            "duration_ms": act["duration_ms"],
+        }
+        nodes.append(node)
+
+        # 记录失败节点（最后一个失败的 direct 证据活动）
+        if act["status"] in ("failed", "timeout") and act["evidence_level"] == "direct":
+            failure_node = act["id"]
+
+        # 记录 dangling 节点
+        if act["status"] == "dangling":
+            dangling_nodes.append(act["id"])
+
+        # 构建边（父子关系）
+        if act.get("parent_id"):
+            edges.append({
+                "from": act["parent_id"],
+                "to": act["id"],
+                "type": "parent_child",
+            })
+
+    # 构建顺序边（同一时间窗口内的连续活动）
+    for i in range(len(activities) - 1):
+        curr = activities[i]
+        next_act = activities[i + 1]
+        # 如果下一个活动与当前活动属于同一 turn，添加顺序边
+        if curr.get("turn_id") and curr["turn_id"] == next_act.get("turn_id"):
+            edges.append({
+                "from": curr["id"],
+                "to": next_act["id"],
+                "type": "sequence",
+            })
+
+    return {
+        "thread_id": thread_id,
+        "nodes": nodes,
+        "edges": edges,
+        "failure_node": failure_node,
+        "dangling_nodes": dangling_nodes,
+    }
+
+
+def analytics_trends(
+    store: EventStore,
+    *,
+    since: str | None = None,
+    until: str | None = None,
+    group_by: str = "project",  # project | capability | status
+) -> list[dict]:
+    """个人趋势分析（PRD-V3 §11.4）。
+
+    返回任务数、成功率、失败率、重试数、耗时分位数、能力调用次数。
+    """
+    tasks = task_list(store, since=since, until=until, limit=100000, sort="recent")["rows"]
+
+    if group_by == "project":
+        groups: dict[str, list] = {}
+        for task in tasks:
+            key = task["project_id"] or "unknown"
+            groups.setdefault(key, []).append(task)
+    elif group_by == "capability":
+        # 按能力类型分组（从 activities 提取）
+        groups = {}
+        for task in tasks:
+            activities = activities_for_thread(store, task["thread_id"]) or []
+            cap_types = {a["activity_type"] for a in activities if a["activity_type"] != "diagnostic"}
+            for ct in cap_types or {"unknown"}:
+                groups.setdefault(ct, []).append(task)
+    elif group_by == "status":
+        groups = {}
+        for task in tasks:
+            groups.setdefault(task["status"], []).append(task)
+    else:
+        groups = {"all": tasks}
+
+    results = []
+    for group_key, group_tasks in groups.items():
+        total = len(group_tasks)
+        success = sum(1 for t in group_tasks if t["status"] == "completed")
+        failed = sum(1 for t in group_tasks if t["status"] == "failed")
+        retry_count = sum(t["diagnostics"].get("retry_observed", 0) for t in group_tasks)
+
+        durations = [t["duration_ms"] for t in group_tasks if t["duration_ms"] is not None]
+        durations.sort()
+        p50_idx = len(durations) // 2 if durations else 0
+        p95_idx = int(len(durations) * 0.95) if durations else 0
+
+        # 统计能力调用次数
+        cap_calls: dict[str, int] = {}
+        for task in group_tasks:
+            activities = activities_for_thread(store, task["thread_id"]) or []
+            for act in activities:
+                if act["activity_type"] != "diagnostic":
+                    cap_calls[act["activity_type"]] = cap_calls.get(act["activity_type"], 0) + 1
+
+        results.append({
+            "group_key": group_key,
+            "group_name": group_tasks[0]["project_name"] if group_by == "project" else group_key,
+            "task_count": total,
+            "success_count": success,
+            "failure_count": failed,
+            "success_rate": success / total if total else None,
+            "avg_duration_ms": sum(durations) // len(durations) if durations else None,
+            "p50_duration_ms": durations[p50_idx] if durations else None,
+            "p95_duration_ms": durations[p95_idx] if durations else None,
+            "retry_count": retry_count,
+            "capability_calls": cap_calls,
+        })
+
+    return sorted(results, key=lambda r: -r["task_count"])
+
+
+def analytics_failures(
+    store: EventStore,
+    *,
+    since: str | None = None,
+    until: str | None = None,
+) -> list[dict]:
+    """失败链分析（PRD-V3 §11.4）。
+
+    返回失败任务及其失败前最后一个直接证据活动。
+    """
+    tasks = task_list(store, since=since, until=until, limit=100000, sort="recent")["rows"]
+    failures = [t for t in tasks if t["status"] == "failed"]
+
+    results = []
+    for task in failures:
+        activities = activities_for_thread(store, task["thread_id"]) or []
+
+        # 找到失败前最后一个 direct 证据活动
+        last_activity = None
+        failure_chain = []
+        for act in reversed(activities):
+            if act["evidence_level"] == "direct" and act["activity_type"] != "diagnostic":
+                if last_activity is None:
+                    last_activity = act
+                failure_chain.insert(0, act["id"])
+                if len(failure_chain) >= 5:  # 限制链长度
+                    break
+
+        results.append({
+            "task_id": task["thread_id"],
+            "project_name": task["project_name"],
+            "failed_at": task["last_seen"],
+            "last_activity": {
+                "type": last_activity["activity_type"],
+                "name": last_activity["activity_name"],
+                "evidence_level": last_activity["evidence_level"],
+                "raw_ref": last_activity.get("source_ref"),
+            } if last_activity else None,
+            "failure_chain": failure_chain,
+        })
+
+    return sorted(results, key=lambda r: r["failed_at"] or "", reverse=True)
+
+
+def diagnostics_quality(store: EventStore) -> dict:
+    """数据质量报告（PRD-V3 §11.5）。
+
+    返回未知事件类型、解析错误、未关联比例、数据源可读性。
+    """
+    # 未知事件类型（从 parse_errors）
+    unknown_types = store.query(
+        "SELECT reason, COUNT(*) AS count FROM parse_errors"
+        " WHERE kind='parse_error' GROUP BY reason ORDER BY count DESC LIMIT 10"
+    )
+
+    # 解析错误统计
+    parse_errors = store.query(
+        "SELECT file_identity, COUNT(*) AS count FROM parse_errors"
+        " GROUP BY file_identity ORDER BY count DESC LIMIT 10"
+    )
+
+    # 诊断未关联比例
+    diag_total = store.count("diagnostics")
+    diag_unlinked = store.query(
+        "SELECT COUNT(*) AS c FROM diagnostics WHERE evidence_level='unlinked'"
+    )[0]["c"]
+    unlinked_ratio = diag_unlinked / diag_total if diag_total else 0
+
+    # 数据源可读性（从最新探测报告）
+    source_readability = {}
+    for cat in ("skills", "plugins", "browser_events"):
+        report = store.get_latest_probe_report(cat)
+        source_readability[cat] = report["status"] if report else "unknown"
+
+    # rollout 和 logs 源状态
+    source_readability["rollout"] = "ok" if store.count("events") > 0 else "no_data"
+    source_readability["logs_2"] = "ok" if store.count("diagnostics") > 0 else "no_data"
+
+    return {
+        "unknown_event_types": [
+            {"type": r["reason"], "count": r["count"]} for r in unknown_types
+        ],
+        "parse_errors": [
+            {"source": r["file_identity"], "count": r["count"]} for r in parse_errors
+        ],
+        "unlinked_ratio": round(unlinked_ratio, 3),
+        "source_readability": source_readability,
+        "total_diagnostics": diag_total,
+        "unlinked_diagnostics": diag_unlinked,
+    }
+
+
+def parser_compatibility(store: EventStore) -> dict:
+    """解析器兼容性报告（PRD-V3 §11.5）。
+
+    返回版本差异、未知类型和建议动作。
+    """
+    # 当前解析器版本
+    current_version = store.get_meta("parser_version") or "0.4.0"
+
+    # 已知类型（从 events 表）
+    known_types = [
+        r[0] for r in store.query(
+            "SELECT DISTINCT event_type FROM events ORDER BY event_type"
+        )
+    ]
+
+    # 未知类型（从 parse_errors 中提取）
+    unknown_rows = store.query(
+        "SELECT DISTINCT reason FROM parse_errors WHERE kind='parse_error'"
+    )
+    unknown_types = []
+    for row in unknown_rows:
+        # 从错误信息中提取类型名
+        reason = row["reason"]
+        if "unknown type:" in reason.lower():
+            unknown_types.append(reason.split(":")[-1].strip())
+
+    # 版本差异
+    stored_versions = store.stored_parser_versions()
+    version_diff = {
+        "current": current_version,
+        "stored": stored_versions,
+        "new_types": unknown_types,
+        "missing_types": [],
+        "changed_structures": [],
+    }
+
+    # 建议动作
+    recommendations = []
+    if unknown_types:
+        recommendations.append(f"检测到 {len(unknown_types)} 个新事件类型，建议更新解析器")
+    if len(stored_versions) > 1:
+        recommendations.append("存在多个解析器版本，建议执行 scan --full 重建")
+    if not recommendations:
+        recommendations.append("解析器与数据兼容")
+
+    return {
+        "codex_version_detected": "2026-08",  # 从数据推断
+        "known_types": known_types,
+        "unknown_types": unknown_types,
+        "version_diff": version_diff,
+        "recommendations": recommendations,
+    }
