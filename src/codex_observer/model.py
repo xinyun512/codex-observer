@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -30,6 +32,19 @@ STATUSES = (
 )
 
 SOURCE_ROLLOUT = "rollout"
+# logs_2.sqlite 补充源：diagnostics.raw_source 与 raw_ref.source 的冻结值（PHASE-2-PLAN §3）
+SOURCE_LOGS = "logs_2"
+
+DIAGNOSTIC_KINDS = (
+    "retry_observed",
+    "failure_observed",
+    "timeout_observed",
+    "router_error",
+    "mcp_lifecycle",
+    "quality",
+)
+EVIDENCE_LEVELS = ("direct", "inferred", "unlinked")
+DIAGNOSTIC_STATUSES = ("observed", "resolved", "unknown")
 
 
 def new_event_id() -> str:
@@ -79,6 +94,89 @@ class RawRef:
 
     def to_json(self) -> dict:
         return {"source": SOURCE_ROLLOUT, "kind": "jsonl", "file": self.file, "line": self.line}
+
+
+def logs_raw_ref(row_id: int, *, file: str = "logs_2.sqlite", table: str = "logs") -> dict:
+    """SQLite 源 raw_ref 分支（PHASE-2-PLAN §3.1）；file/table 绝不含路径分隔符。"""
+    return {
+        "source": SOURCE_LOGS,
+        "kind": "sqlite",
+        "file": file,
+        "table": table,
+        "row_id": row_id,
+    }
+
+
+@dataclass
+class Diagnostic:
+    """可重建诊断投影（PHASE-2-PLAN §3）：独立存储，不伪装成原始事件。
+
+    只有 direct 或唯一 inferred 才允许 related_event_id/retry_of；
+    unlinked 必须保持归属与关联字段为空。
+    """
+
+    diagnostic_kind: str  # DIAGNOSTIC_KINDS 之一
+    evidence_level: str  # direct | inferred | unlinked
+    status: str  # observed | resolved | unknown
+    raw_source: str  # logs_2
+    raw_table: str
+    raw_row_id: int
+    source_identity: str
+    parser_version: str
+    timestamp: str | None = None  # iso_z；源时间不可靠时为 None
+    timestamp_confidence: str = "low"
+    project_id: str | None = None
+    project_name: str | None = None
+    thread_id: str | None = None
+    turn_id: str | None = None
+    call_id: str | None = None
+    related_event_id: str | None = None
+    retry_of: str | None = None
+    diagnostic_code: str | None = None  # 白名单代码，如 responses_retry
+    retry_index: int | None = None
+    candidate_count: int = 0  # 关联候选数（P2-B：0/1/N，inferred 唯一候选时为 1）
+    raw_file: str = "logs_2.sqlite"
+    id: str = field(default_factory=new_event_id)
+
+    def source_ref(self) -> str:
+        """dedupe 用的源内引用：table:row_id。"""
+        return f"{self.raw_table}:{self.raw_row_id}"
+
+    def dedupe_key(self) -> str:
+        """source + source_ref + diagnostic_kind + parser_version 的 SHA-256。"""
+        material = "|".join(
+            [self.raw_source, self.source_ref(), self.diagnostic_kind, self.parser_version]
+        )
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+    def raw_ref_json(self) -> str:
+        return json.dumps(
+            logs_raw_ref(self.raw_row_id, file=self.raw_file, table=self.raw_table),
+            ensure_ascii=False,
+        )
+
+    def to_json(self) -> dict:
+        """对外 JSON 形态，对齐 schemas/diagnostic.schema.json。"""
+        return {
+            "id": self.id,
+            "diagnostic_kind": self.diagnostic_kind,
+            "evidence_level": self.evidence_level,
+            "status": self.status,
+            "project_id": self.project_id,
+            "project_name": self.project_name,
+            "thread_id": self.thread_id,
+            "turn_id": self.turn_id,
+            "call_id": self.call_id,
+            "related_event_id": self.related_event_id,
+            "retry_of": self.retry_of,
+            "diagnostic_code": self.diagnostic_code,
+            "retry_index": self.retry_index,
+            "candidate_count": self.candidate_count,
+            "timestamp": self.timestamp,
+            "timestamp_confidence": self.timestamp_confidence,
+            "parser_version": self.parser_version,
+            "raw_ref": json.loads(self.raw_ref_json()),
+        }
 
 
 @dataclass

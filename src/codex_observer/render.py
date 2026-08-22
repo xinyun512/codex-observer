@@ -51,7 +51,7 @@ def markdown_table(headers: list[str], rows: list[list[str]]) -> str:
 
 
 def meta_envelope(
-    data, *, range_label: dict | None, last_scan: str | None
+    data, *, range_label: dict | None, last_scan: str | None, extra: dict | None = None
 ) -> str:
     meta = {
         "range": range_label,
@@ -59,4 +59,6 @@ def meta_envelope(
         "parser_version": PARSER_VERSION,
         "generated_at": iso_z(datetime.now(timezone.utc)),
     }
+    if extra:
+        meta.update(extra)
     return json.dumps({"meta": meta, "data": data}, ensure_ascii=False, indent=2)

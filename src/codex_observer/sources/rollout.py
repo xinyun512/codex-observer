@@ -48,14 +48,18 @@ _TOOL_KIND = {
 }
 
 # 已知但非事件的 payload.type：仅计数忽略（DATA-SOURCES §3.2 全量枚举）
+# user_message 例外：recording.prompt != disabled 时由 prompt 证据路径单独处理
 _KNOWN_NON_EVENT_PAYLOADS = frozenset(
     {
-        "message", "reasoning", "user_message", "agent_message", "agent_reasoning",
+        "message", "reasoning", "agent_message", "agent_reasoning",
         "token_count", "patch_apply_end", "thread_settings_applied", "thread_rolled_back",
         "context_compacted", "web_search_call", "web_search_end",
         "tool_search_call", "tool_search_output",
     }
 )
+
+# 明确标记为用户输入的 payload.type（PRD-V3.3 §2，evidence_level=direct）
+_USER_MESSAGE_PAYLOAD = "user_message"
 
 # 已知但非事件的顶层类型（compacted 为旧格式，忽略且不计 parse_error；F8）
 _KNOWN_NON_EVENT_TOP = frozenset({"world_state", "compacted"})
@@ -77,6 +81,7 @@ class ScanStats:
     lines_read: int = 0
     events_inserted: int = 0
     events_skipped: int = 0
+    prompt_facts_inserted: int = 0
     parse_errors: int = 0
     warnings: list[str] = field(default_factory=list)
 
@@ -185,13 +190,19 @@ class _FileState:
 
 
 class RolloutScanner:
-    def __init__(self, store: EventStore, resolver: ProjectResolver):
+    def __init__(self, store: EventStore, resolver: ProjectResolver,
+                 prompt_mode: str = "disabled", raw_store=None):
         self.store = store
         self.resolver = resolver
+        # PRD-V3.3 §1：disabled 完全不读 prompt 正文；raw_local 的原文只写入
+        # 独立的 RawPromptStore（用户私有文件），绝不进 events/diagnostics/prompt_facts。
+        self.prompt_mode = prompt_mode if prompt_mode in ("digest", "raw_local") else "disabled"
+        self.raw_store = raw_store if self.prompt_mode == "raw_local" else None
         self.stats = ScanStats()
         self._events: list[Event] = []
         self._dedupes: list[str] = []
         self._errors: list[dict] = []
+        self._prompt_facts: list[dict] = []
 
     # ---- 扫描驱动 ----
 
@@ -204,6 +215,8 @@ class RolloutScanner:
             # --full：删除与全量重建在同一事务内（MVP-SPEC §4）；异常回滚保留旧库
             with self.store.atomic():
                 self.store.delete_all_rollout_data()
+                if self.raw_store is not None:
+                    self.raw_store.delete_all_rollout()
                 for path in files:
                     self._scan_file(path)
                 self._flush()
@@ -229,6 +242,8 @@ class RolloutScanner:
             if cursor["file_identity"] != identity or st.st_size < cursor["byte_offset"]:
                 # 同名替换或截断：删除旧身份数据后从 0 扫描
                 self.store.delete_file_data(name, cursor["file_identity"])
+                if self.raw_store is not None:
+                    self.raw_store.delete_file_identity(cursor["file_identity"])
                 self.stats.files_replaced += 1
             else:
                 offset = cursor["byte_offset"]
@@ -327,6 +342,17 @@ class RolloutScanner:
             self._error(name, line_no, identity, "missing payload.type")
             return
         if ptype in _KNOWN_NON_EVENT_PAYLOADS:
+            if (
+                ptype == "message"
+                and self.prompt_mode != "disabled"
+                and payload.get("role") == "user"
+            ):
+                # 非 user_message 形态的疑似用户输入：不猜测落库，仅兼容性告警
+                self._error(name, line_no, identity,
+                            "user-role message not in canonical form, skipped", kind="warning")
+            return
+        if ptype == _USER_MESSAGE_PAYLOAD:
+            self._handle_user_message(rec, payload, name, line_no, identity, st)
             return
         if ptype not in _EVENT_PAYLOADS:
             self._error(name, line_no, identity, f"unknown payload.type: {_sanitize_token(ptype)}")
@@ -448,6 +474,47 @@ class RolloutScanner:
                 project=st.project_for(st.current_turn),
             )
             return
+
+    def _handle_user_message(self, rec, payload, name, line_no, identity, st: _FileState) -> None:
+        """V3.3-A：明确标记为用户消息的事件 -> prompt_facts 脱敏摘要。
+
+        disabled 模式不读取正文直接返回；digest/raw_local 只落哈希与标签。
+        """
+        if self.prompt_mode == "disabled":
+            return
+        text = payload.get("message")
+        if not isinstance(text, str):
+            # 无法确认正文的用户消息不落库，只留兼容性告警（PRD-V3.3 §2）
+            self._error(name, line_no, identity,
+                        "user_message missing text body", kind="warning")
+            return
+        from ..prompts import digest_prompt
+        digest = digest_prompt(text)
+        ts_iso, ts_conf = self._record_ts(rec)
+        fact = {
+                "id": uuid.uuid4().hex,
+                "dedupe_key": hashlib.sha256(
+                    f"prompt|rollout|{identity}|{line_no}".encode("utf-8")
+                ).hexdigest(),
+                "thread_id": st.thread_id,
+                "turn_id": st.current_turn,
+                "timestamp": ts_iso,
+                "prompt_hash": digest["prompt_hash"],
+                "char_count": digest["char_count"],
+                "token_estimate": digest["token_estimate"],
+                "structure_json": json.dumps(digest["structure"], ensure_ascii=False),
+                "source": "rollout",
+                "raw_file": name,
+                "raw_line": line_no,
+                "file_identity": identity,
+                "evidence_level": "direct",
+                "timestamp_confidence": ts_conf,
+                "parser_version": PARSER_VERSION,
+            }
+        self._prompt_facts.append(fact)
+        if self.raw_store is not None:
+            # raw_local：原文只进隔离存储；不落 events/诊断/日志/终端（§6）
+            self.raw_store.insert(fact, text)
 
     @staticmethod
     def _mcp_result(result: object) -> tuple[str, str | None]:
@@ -579,6 +646,10 @@ class RolloutScanner:
             self.stats.events_inserted += ins
             self.stats.events_skipped += skip
             self._events, self._dedupes = [], []
+        if self._prompt_facts:
+            ins, _ = self.store.insert_prompt_facts(self._prompt_facts)
+            self.stats.prompt_facts_inserted += ins
+            self._prompt_facts = []
         if self._errors:
             self.stats.parse_errors += self.store.insert_parse_errors(
                 [e for e in self._errors if e["kind"] == "parse_error"]

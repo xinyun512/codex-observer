@@ -39,6 +39,18 @@
             "line": {"type": "integer", "minimum": 1}
           },
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["source", "kind", "file", "table", "row_id"],
+          "properties": {
+            "source": {"const": "logs_2"},
+            "kind": {"const": "sqlite"},
+            "file": {"type": "string", "pattern": "^[^/\\\\]+$"},
+            "table": {"type": "string", "pattern": "^[^/\\\\]+$"},
+            "row_id": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
         }
       ]
     }

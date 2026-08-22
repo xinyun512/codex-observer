@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/codex-observer/codex-observer/schema/diagnostic.schema.json",
+  "title": "Codex Observer Diagnostic",
+  "description": "可重建诊断投影（PHASE-2-PLAN §3）；unlinked 诊断不得携带归属与关联字段。",
+  "type": "object",
+  "required": ["id", "diagnostic_kind", "evidence_level", "status", "parser_version", "raw_ref"],
+  "properties": {
+    "id": {"type": "string"},
+    "diagnostic_kind": {
+      "enum": ["retry_observed", "failure_observed", "timeout_observed", "router_error", "mcp_lifecycle", "quality"]
+    },
+    "evidence_level": {"enum": ["direct", "inferred", "unlinked"]},
+    "status": {"enum": ["observed", "resolved", "unknown"]},
+    "project_id": {"type": ["string", "null"]},
+    "project_name": {"type": ["string", "null"]},
+    "thread_id": {"type": ["string", "null"]},
+    "turn_id": {"type": ["string", "null"]},
+    "call_id": {"type": ["string", "null"]},
+    "related_event_id": {"type": ["string", "null"]},
+    "retry_of": {"type": ["string", "null"]},
+    "diagnostic_code": {"type": ["string", "null"]},
+    "retry_index": {"type": ["integer", "null"], "minimum": 0},
+    "candidate_count": {"type": "integer", "minimum": 0},
+    "timestamp": {"type": ["string", "null"], "format": "date-time"},
+    "timestamp_confidence": {"enum": ["high", "low"]},
+    "parser_version": {"type": "string"},
+    "raw_ref": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["source", "kind", "file", "line"],
+          "properties": {
+            "source": {"const": "rollout"},
+            "kind": {"const": "jsonl"},
+            "file": {"type": "string", "pattern": "^[^/\\\\]+$"},
+            "line": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["source", "kind", "file", "table", "row_id"],
+          "properties": {
+            "source": {"const": "logs_2"},
+            "kind": {"const": "sqlite"},
+            "file": {"type": "string", "pattern": "^[^/\\\\]+$"},
+            "table": {"type": "string", "pattern": "^[^/\\\\]+$"},
+            "row_id": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": false
+}
