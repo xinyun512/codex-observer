@@ -39,6 +39,9 @@ class Config:
     # V3 配置（PRD-V3 §13）
     recording_browser: str = "disabled"  # disabled | observed
     recording_inventory: str = "enabled"  # enabled | disabled
+    # V3.3 配置（PRD-V3.3 §1）
+    recording_prompt: str = "disabled"  # disabled | digest | raw_local
+    prompt_retention_days: int = 30  # 仅 raw_local 生效，0 表示跟随数据库生命周期
     sources_skills: list[str] = field(default_factory=list)
     sources_plugins: list[str] = field(default_factory=list)
     sources_browser_events: list[str] = field(default_factory=list)
@@ -96,6 +99,18 @@ def load_config(path: str | None = None) -> Config:
         if inventory not in {"enabled", "disabled"}:
             raise ConfigError(f"配置文件损坏: {cfg_path}: recording.inventory 必须是 enabled 或 disabled")
         cfg.recording_inventory = inventory
+    # V3.3 配置
+    if "prompt" in recording:
+        prompt = str(recording["prompt"])
+        if prompt not in {"disabled", "digest", "raw_local"}:
+            raise ConfigError(
+                f"配置文件损坏: {cfg_path}: recording.prompt 必须是 disabled、digest 或 raw_local"
+            )
+        cfg.recording_prompt = prompt
+    if "prompt_retention_days" in recording:
+        cfg.prompt_retention_days = int(recording["prompt_retention_days"])
+        if cfg.prompt_retention_days < 0:
+            raise ConfigError(f"配置文件损坏: {cfg_path}: recording.prompt_retention_days 不能为负数")
 
     sources = data.get("sources") or {}
     if not isinstance(sources, dict):

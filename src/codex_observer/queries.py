@@ -1001,7 +1001,18 @@ def task_graph(store: EventStore, ref: str) -> dict | None:
     failure_node = None
     dangling_nodes = []
 
-    # 构建节点
+    # Turn 父节点必须显式存在，避免 parent_child 边悬空。
+    turns = {}
+    for act in activities:
+        if act.get("turn_id"):
+            turns.setdefault(act["turn_id"], {
+                "id": f"turn:{thread_id}:{act['turn_id']}", "type": "turn",
+                "name": act["turn_id"], "status": "unknown", "evidence_level": "direct",
+                "started_at": act["started_at"], "duration_ms": None,
+            })
+    nodes.extend(turns.values())
+
+    # 构建活动节点
     for act in activities:
         node = {
             "id": act["id"],
@@ -1091,10 +1102,11 @@ def analytics_trends(
         failed = sum(1 for t in group_tasks if t["status"] == "failed")
         retry_count = sum(t["diagnostics"].get("retry_observed", 0) for t in group_tasks)
 
-        durations = [t["duration_ms"] for t in group_tasks if t["duration_ms"] is not None]
-        durations.sort()
-        p50_idx = len(durations) // 2 if durations else 0
-        p95_idx = int(len(durations) * 0.95) if durations else 0
+        durations = sorted(t["duration_ms"] for t in group_tasks if t["duration_ms"] is not None)
+        # Keep the same nearest-rank definition used by quality metrics:
+        # ceil(q*n)-1, which is deterministic for both small and even samples.
+        p50_idx = math.ceil(0.50 * len(durations)) - 1 if durations else 0
+        p95_idx = math.ceil(0.95 * len(durations)) - 1 if durations else 0
 
         # 统计能力调用次数
         cap_calls: dict[str, int] = {}
@@ -1132,7 +1144,7 @@ def analytics_failures(
     返回失败任务及其失败前最后一个直接证据活动。
     """
     tasks = task_list(store, since=since, until=until, limit=100000, sort="recent")["rows"]
-    failures = [t for t in tasks if t["status"] == "failed"]
+    failures = [t for t in tasks if t["status"] in {"failed", "possible_stuck"} or t["failed_calls"] or t["tool_dangling"]]
 
     results = []
     for task in failures:

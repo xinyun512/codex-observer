@@ -144,6 +144,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_capability_unique
 ON capability_inventory(capability_type, name, version, provider);
 CREATE INDEX IF NOT EXISTS idx_capability_type ON capability_inventory(capability_type, usage_status);
 CREATE INDEX IF NOT EXISTS idx_capability_last_seen ON capability_inventory(last_seen_at);
+-- V3.3-A：Prompt 脱敏摘要事实（PRD-V3.3 §3）；仅 digest 模式写入，正文永不落库
+CREATE TABLE IF NOT EXISTS prompt_facts (
+  id TEXT PRIMARY KEY,
+  dedupe_key TEXT NOT NULL UNIQUE, -- source+file_identity+raw_line 的 SHA-256（幂等）
+  thread_id TEXT,
+  turn_id TEXT,
+  timestamp TEXT,
+  prompt_hash TEXT NOT NULL,
+  char_count INTEGER NOT NULL,
+  token_estimate INTEGER NOT NULL,
+  structure_json TEXT NOT NULL,    -- 布尔/计数标签，不含任何原文片段
+  source TEXT NOT NULL,            -- rollout
+  raw_file TEXT,
+  raw_line INTEGER,
+  file_identity TEXT NOT NULL,
+  evidence_level TEXT NOT NULL,    -- direct（源事件明确标记为用户消息）
+  timestamp_confidence TEXT NOT NULL,
+  parser_version TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_facts_thread ON prompt_facts(thread_id);
+CREATE INDEX IF NOT EXISTS idx_prompt_facts_turn ON prompt_facts(turn_id);
 """
 
 _EVENT_COLUMNS = (
@@ -314,6 +336,7 @@ class EventStore:
         with self.atomic():
             self.conn.execute("DELETE FROM events WHERE file_identity=?", (file_identity,))
             self.conn.execute("DELETE FROM parse_errors WHERE file_identity=?", (file_identity,))
+            self.conn.execute("DELETE FROM prompt_facts WHERE file_identity=?", (file_identity,))
             self.conn.execute("DELETE FROM scan_cursors WHERE file_name=?", (file_name,))
 
     def delete_all_rollout_data(self) -> None:
@@ -321,6 +344,7 @@ class EventStore:
         with self.atomic():
             self.conn.execute("DELETE FROM events WHERE source='rollout'")
             self.conn.execute("DELETE FROM parse_errors")
+            self.conn.execute("DELETE FROM prompt_facts WHERE source='rollout'")
             self.conn.execute("DELETE FROM scan_cursors")
 
     # ---- Phase 2：诊断投影与 SQLite 源游标 ----
@@ -506,13 +530,28 @@ class EventStore:
     # ---- 数据管理 ----
 
     def delete_project(self, project_id: str) -> int:
-        """删除项目的事件和已关联诊断投影。"""
+        """删除项目事实及全部可重建 V3 清单，避免保留过期派生数据。"""
         with self.atomic():
+            thread_ids = [
+                r[0]
+                for r in self.conn.execute(
+                    "SELECT DISTINCT thread_id FROM events"
+                    " WHERE project_id=? AND thread_id IS NOT NULL",
+                    (project_id,),
+                )
+            ]
             event_cur = self.conn.execute("DELETE FROM events WHERE project_id=?", (project_id,))
             diag_cur = self.conn.execute(
                 "DELETE FROM diagnostics WHERE project_id=?", (project_id,)
             )
-        return max(event_cur.rowcount or 0, 0) + max(diag_cur.rowcount or 0, 0)
+            prompt_deleted = 0
+            for tid in thread_ids:
+                cur = self.conn.execute("DELETE FROM prompt_facts WHERE thread_id=?", (tid,))
+                prompt_deleted += max(cur.rowcount or 0, 0)
+            inventory_cur = self.conn.execute("DELETE FROM capability_inventory")
+            probe_cur = self.conn.execute("DELETE FROM source_probe_reports")
+        return sum(max(cur.rowcount or 0, 0)
+                   for cur in (event_cur, diag_cur, inventory_cur, probe_cur)) + prompt_deleted
 
     def delete_before(self, iso_utc: str) -> int:
         with self.atomic():
@@ -521,6 +560,107 @@ class EventStore:
             self.conn.execute(
                 "DELETE FROM diagnostics WHERE timestamp IS NOT NULL AND timestamp < ?",
                 (iso_utc,),
+            )
+            self.conn.execute(
+                "DELETE FROM prompt_facts WHERE timestamp IS NOT NULL AND timestamp < ?",
+                (iso_utc,),
+            )
+            inventory_cur = self.conn.execute("DELETE FROM capability_inventory")
+            probe_cur = self.conn.execute("DELETE FROM source_probe_reports")
+        return max(cur.rowcount or 0, 0) + max(inventory_cur.rowcount or 0, 0) + max(probe_cur.rowcount or 0, 0)
+
+    # ---- V3.3-A：Prompt 脱敏摘要事实 ----
+
+    _PROMPT_FACT_COLUMNS = (
+        "id", "dedupe_key", "thread_id", "turn_id", "timestamp", "prompt_hash",
+        "char_count", "token_estimate", "structure_json", "source", "raw_file",
+        "raw_line", "file_identity", "evidence_level", "timestamp_confidence",
+        "parser_version", "created_at",
+    )
+
+    def insert_prompt_facts(self, facts: list[dict]) -> tuple[int, int]:
+        """批量 INSERT OR IGNORE；返回 (inserted, skipped)。dedupe_key 保证幂等。"""
+        if not facts:
+            return (0, 0)
+        now = _now()
+        rows = [
+            (
+                f["id"], f["dedupe_key"], f["thread_id"], f["turn_id"], f["timestamp"],
+                f["prompt_hash"], f["char_count"], f["token_estimate"], f["structure_json"],
+                f["source"], f["raw_file"], f["raw_line"], f["file_identity"],
+                f["evidence_level"], f["timestamp_confidence"], f["parser_version"], now,
+            )
+            for f in facts
+        ]
+        with self.atomic():
+            cur = self.conn.executemany(
+                f"INSERT OR IGNORE INTO prompt_facts({', '.join(self._PROMPT_FACT_COLUMNS)}) "
+                f"VALUES({', '.join('?' for _ in self._PROMPT_FACT_COLUMNS)})",
+                rows,
+            )
+        inserted = max(cur.rowcount or 0, 0)
+        return (inserted, len(rows) - inserted)
+
+    def prompt_facts_for_thread(self, thread_id: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM prompt_facts WHERE thread_id=? ORDER BY timestamp, id",
+            (thread_id,),
+        ).fetchall()
+
+    def prompt_summary(self, thread_id: str) -> dict:
+        """会话级 prompt 摘要（PRD-V3.3 §4）：只聚合脱敏元数据。"""
+        import json as _json
+        rows = self.prompt_facts_for_thread(thread_id)
+        total_chars = sum(r["char_count"] for r in rows)
+        total_tokens = sum(r["token_estimate"] for r in rows)
+        tags: dict[str, int] = {}
+        sensitive: dict[str, int] = {}
+        turns: dict[str, dict] = {}
+        for r in rows:
+            try:
+                structure = _json.loads(r["structure_json"])
+            except ValueError:
+                structure = {}
+            for key in ("has_code_block", "has_url", "has_error_stack", "has_path"):
+                if structure.get(key):
+                    tags[key] = tags.get(key, 0) + 1
+            for label, n in (structure.get("sensitive") or {}).items():
+                sensitive[label] = sensitive.get(label, 0) + int(n)
+            turn_key = r["turn_id"] or ""
+            bucket = turns.setdefault(turn_key, {"turn_id": r["turn_id"], "count": 0})
+            bucket["count"] += 1
+        timestamps = [r["timestamp"] for r in rows if r["timestamp"]]
+        return {
+            "thread_id": thread_id,
+            "message_count": len(rows),
+            "char_total": total_chars,
+            "token_estimate_total": total_tokens,
+            "structure_tags": tags,
+            "sensitive_labels": sensitive,
+            "turns": sorted(turns.values(), key=lambda t: (t["turn_id"] or "")),
+            "first_at": min(timestamps) if timestamps else None,
+            "last_at": max(timestamps) if timestamps else None,
+        }
+
+    def prompt_fact_count(self) -> int:
+        return self.count("prompt_facts")
+
+    def prompt_delete(
+        self, thread_id: str | None = None, before: str | None = None
+    ) -> int:
+        """按会话/时间范围删除 prompt 事实（PRD-V3.3 §5 prompt purge）。"""
+        cond, params = [], []
+        if thread_id is not None:
+            cond.append("thread_id=?")
+            params.append(thread_id)
+        if before is not None:
+            cond.append("timestamp IS NOT NULL AND timestamp < ?")
+            params.append(before)
+        if not cond:
+            raise ValueError("prompt_delete 需要 thread_id 或 before")
+        with self.atomic():
+            cur = self.conn.execute(
+                "DELETE FROM prompt_facts WHERE " + " AND ".join(cond), tuple(params)
             )
         return max(cur.rowcount or 0, 0)
 
@@ -531,6 +671,7 @@ class EventStore:
                 "events", "parse_errors", "scan_cursors",
                 "diagnostics", "source_cursors", "meta",
                 "source_probe_reports", "capability_inventory",
+                "prompt_facts",
             ):
                 self.conn.execute(f"DELETE FROM {table}")
 

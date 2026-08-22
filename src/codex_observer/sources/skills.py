@@ -206,21 +206,21 @@ class SkillAdapter:
     def __init__(self, store: "EventStore | None" = None):
         self.store = store
 
-    def probe(self) -> dict:
+    def probe(self, custom_paths: list[str] | None = None) -> dict:
         """探测 Skill 数据源，返回可读性和候选路径。"""
-        active_path = get_active_source_path(CATEGORY_SKILLS)
+        active_path = get_active_source_path(CATEGORY_SKILLS, custom_paths=custom_paths)
         return {
             "category": CATEGORY_SKILLS,
             "active_path": active_path,
             "available": active_path is not None,
         }
 
-    def scan(self, cursor: str | None = None) -> SkillScanResult:
+    def scan(self, cursor: str | None = None, custom_paths: list[str] | None = None) -> SkillScanResult:
         """扫描 Skill 安装清单。
 
         当前版本只支持安装清单扫描，不支持增量游标。
         """
-        active_path = get_active_source_path(CATEGORY_SKILLS)
+        active_path = get_active_source_path(CATEGORY_SKILLS, custom_paths=custom_paths)
         if active_path is None:
             return SkillScanResult(
                 errors=[{
@@ -233,6 +233,9 @@ class SkillAdapter:
         # 确定 path_category
         from .probe import DEFAULT_SKILLS_CANDIDATES
         path_category = "primary"
+        custom_paths = custom_paths or []
+        if any(os.path.abspath(os.path.expanduser(p)) == active_path for p in custom_paths):
+            path_category = "user_defined"
         for cat, path in DEFAULT_SKILLS_CANDIDATES:
             if os.path.abspath(os.path.expanduser(path)) == active_path:
                 path_category = cat
@@ -240,9 +243,9 @@ class SkillAdapter:
 
         return scan_skill_directory(active_path, path_category)
 
-    def scan_and_save(self) -> SkillScanResult:
+    def scan_and_save(self, custom_paths: list[str] | None = None) -> SkillScanResult:
         """扫描并保存到能力清单。"""
-        result = self.scan()
+        result = self.scan(custom_paths=custom_paths)
         if self.store is None:
             return result
 
@@ -255,7 +258,7 @@ class SkillAdapter:
             # 检查是否已存在（版本变更检测）
             existing = self.store.conn.execute(
                 "SELECT id, manifest_hash FROM capability_inventory"
-                " WHERE capability_type=? AND name=? AND version=? AND provider IS ?",
+                " WHERE capability_type=? AND name=? AND version IS ? AND provider IS ?",
                 (CAPABILITY_TYPE_SKILL, manifest.name, manifest.version, manifest.provider),
             ).fetchone()
 

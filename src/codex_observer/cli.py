@@ -36,8 +36,11 @@ from .queries import (
 from .render import fmt_ms, fmt_rate, fmt_ts, markdown_table, meta_envelope, table
 from .diagnostics import epoch_to_iso
 from .sources.logs import read_row_metadata, scan_logs
+from .sources.browser import browser_candidate_paths, scan_browser_events
+from .sources.plugins import PluginAdapter
 from .sources.probe import probe_all_sources
 from .sources.rollout import RolloutScanner
+from .sources.skills import SkillAdapter
 from .store import EventStore, StoreError
 from .watch import (
     MIN_INTERVAL,
@@ -96,7 +99,7 @@ def _row_to_event_json(row: dict) -> dict:
         "parser_version": row["parser_version"],
         "timestamp_confidence": row["timestamp_confidence"],
         "raw_ref": {
-            "source": "rollout",
+            "source": row["source"],
             "kind": "jsonl",
             "file": row["raw_file"],
             "line": row["raw_line"],
@@ -136,6 +139,8 @@ def _print_rollout_stats(stats) -> None:
     )
     print(f"lines: {stats.lines_read}")
     print(f"events: {stats.events_inserted} inserted, {stats.events_skipped} skipped")
+    if stats.prompt_facts_inserted:
+        print(f"prompt facts: {stats.prompt_facts_inserted} inserted (digest)")
     print(f"parse errors: {stats.parse_errors}")
 
 
@@ -176,8 +181,23 @@ def cmd_scan(args) -> int:
                 store.touch_last_scan()
                 rc = EXIT_WARN
             else:
-                scanner = RolloutScanner(store, ProjectResolver(cfg.projects))
-                rollout_stats = scanner.scan(source_dir, full=args.full)
+                raw_store = None
+                if cfg.recording_prompt == "raw_local":
+                    # PRD-V3.3 §6：启用警告；原文只进用户私有的独立本地存储
+                    _err("warning: recording.prompt=raw_local 已启用，prompt 原文将保存到"
+                         "本地隔离存储（仅当前用户可读）")
+                    from .prompts import open_raw_store
+                    raw_store = open_raw_store(cfg)
+                try:
+                    scanner = RolloutScanner(
+                        store, ProjectResolver(cfg.projects),
+                        prompt_mode=cfg.recording_prompt, raw_store=raw_store,
+                    )
+                    rollout_stats = scanner.scan(source_dir, full=args.full)
+                finally:
+                    if raw_store is not None:
+                        raw_store.enforce_retention(cfg.prompt_retention_days)
+                        raw_store.close()
                 _print_rollout_stats(rollout_stats)
         if want_logs:
             logs_stats = scan_logs(store, cfg.logs_db, full=args.full)
@@ -186,6 +206,14 @@ def cmd_scan(args) -> int:
                 rc = EXIT_WARN
             else:
                 _print_logs_stats(logs_stats)
+
+        # V3 adapters are derived/read-only sources. They run after the base
+        # facts are available and remain opt-out through recording.inventory.
+        if cfg.recording_inventory == "enabled":
+            SkillAdapter(store).scan_and_save(custom_paths=cfg.sources_skills or None)
+            PluginAdapter(store).scan_and_save(custom_paths=cfg.sources_plugins or None)
+        if cfg.recording_browser == "observed":
+            scan_browser_events(store, browser_candidate_paths(cfg.sources_browser_events))
 
     if args.full and want_rollout and want_logs:
         # --full 重建两个源：删除与全量重扫在同一事务内（PHASE-2-PLAN §5）
@@ -558,6 +586,9 @@ def cmd_serve(args) -> int:
     """Phase 4 预览版：本地 Web UI（仅 127.0.0.1），内嵌 watch 持续增量入库。"""
     # serve 多线程共享单连接：serve 的全局锁串行化一切访问，故关闭 sqlite 线程检查
     cfg, store = _bootstrap(args, check_same_thread=False)
+    if cfg.recording_prompt == "raw_local":
+        _err("warning: recording.prompt=raw_local 已启用，prompt 原文将保存到"
+             "本地隔离存储（仅当前用户可读）")
     versions = store.stored_parser_versions()
     if versions and any(v != PARSER_VERSION for v in versions):
         _err(
@@ -754,6 +785,144 @@ def cmd_capabilities_show(args) -> int:
         print(f"  evidence_level: {row['evidence_level']}")
         print(f"  installed_at: {row['installed_at'] or '-'}")
         print(f"  last_seen_at: {row['last_seen_at'] or '-'}")
+    return EXIT_OK
+
+
+# ---- V3.3：prompt 证据 ----
+
+
+def cmd_prompt_status(args) -> int:
+    cfg, store = _bootstrap(args)
+    print(f"recording.prompt: {cfg.recording_prompt}")
+    if cfg.recording_prompt == "raw_local":
+        from .prompts import open_raw_store, raw_store_path
+        print(f"prompt_retention_days: {cfg.prompt_retention_days}")
+        path = raw_store_path(cfg.database)
+        print(f"raw store: {path} ({'present' if os.path.exists(path) else 'not created'})")
+        print("warning: raw_local 已启用，prompt 原文保存于本地隔离存储（仅当前用户可读）")
+        raw = open_raw_store(cfg)
+        if raw is not None:
+            try:
+                print(f"raw prompts: {raw.count()}")
+            finally:
+                raw.close()
+    if cfg.recording_prompt == "disabled":
+        print("未记录 Prompt（默认隐私边界；开启请设置 [recording].prompt）")
+        return EXIT_OK
+    print(f"prompt facts: {store.prompt_fact_count()}")
+    return EXIT_OK
+
+
+def cmd_prompt_list(args) -> int:
+    cfg, store = _bootstrap(args)
+    if cfg.recording_prompt == "disabled":
+        print("未记录 Prompt（recording.prompt=disabled）")
+        return EXIT_OK
+    rows = store.prompt_facts_for_thread(args.thread)
+    if args.json:
+        print(json.dumps({
+            "meta": {"thread_id": args.thread, "mode": cfg.recording_prompt,
+                     "total": len(rows)},
+            "data": [
+                {
+                    "id": r["id"],
+                    "turn_id": r["turn_id"],
+                    "timestamp": r["timestamp"],
+                    "prompt_hash": r["prompt_hash"],
+                    "char_count": r["char_count"],
+                    "token_estimate": r["token_estimate"],
+                    "structure": json.loads(r["structure_json"]),
+                    "evidence_level": r["evidence_level"],
+                    "raw_ref": {"source": r["source"], "file": r["raw_file"],
+                                "line": r["raw_line"]},
+                }
+                for r in rows
+            ],
+        }, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not rows:
+        print("该会话暂无 prompt 事实")
+        return EXIT_OK
+    print(table(
+        ["time", "turn", "chars", "tokens", "tags", "hash"],
+        [
+            [
+                fmt_ts(r["timestamp"]),
+                (r["turn_id"] or "-")[:8],
+                str(r["char_count"]),
+                str(r["token_estimate"]),
+                ",".join(k for k, v in json.loads(r["structure_json"]).items()
+                         if v is True) or "-",
+                r["prompt_hash"][:12],
+            ]
+            for r in rows
+        ],
+    ))
+    return EXIT_OK
+
+
+def cmd_prompt_show(args) -> int:
+    """按 Turn 查看原文，仅 raw_local；从独立隔离存储读取（PRD-V3.3 §5/§6）。"""
+    cfg, store = _bootstrap(args)
+    if cfg.recording_prompt != "raw_local":
+        _err(f"原文查看不可用（recording.prompt={cfg.recording_prompt}）；"
+             "digest 模式请使用 prompt list 查看脱敏摘要")
+        return EXIT_FATAL
+    from .prompts import open_raw_store
+    raw = open_raw_store(cfg)
+    if raw is None:
+        _err("raw_local 原文存储不可用")
+        return EXIT_FATAL
+    try:
+        rows = raw.get_by_turn(args.thread, args.turn)
+    finally:
+        raw.close()
+    if not rows:
+        _err(f"未找到原文: thread={args.thread} turn={args.turn}")
+        return EXIT_FATAL
+    if args.json:
+        print(json.dumps({
+            "meta": {"thread_id": args.thread, "turn_id": args.turn, "mode": "raw_local"},
+            "data": [
+                {
+                    "id": r["id"], "timestamp": r["timestamp"],
+                    "prompt_hash": r["prompt_hash"], "body": r["body"],
+                    "raw_ref": {"file": r["raw_file"], "line": r["raw_line"]},
+                }
+                for r in rows
+            ],
+        }, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    for r in rows:
+        print(f"--- prompt {r['id'][:12]} {fmt_ts(r['timestamp'])}"
+              f" ({r['raw_file']}:{r['raw_line']}) ---")
+        print(r["body"])
+    return EXIT_OK
+
+
+def cmd_prompt_purge(args) -> int:
+    cfg, store = _bootstrap(args)
+    before = None
+    if args.before:
+        try:
+            before = before_boundary(args.before, cfg.timezone)
+        except ValueError as exc:
+            _err(str(exc))
+            return EXIT_FATAL
+    if not args.thread and before is None:
+        _err("prompt purge 需要 --thread 和/或 --before（全量清理请用 data purge --yes）")
+        return EXIT_FATAL
+    n = store.prompt_delete(thread_id=args.thread, before=before)
+    print(f"deleted {n} prompt facts")
+    # raw_local：隔离存储同步彻底清理（删除后不可恢复，§6）
+    from .prompts import open_raw_store
+    raw = open_raw_store(cfg)
+    if raw is not None:
+        try:
+            rn = raw.delete(thread_id=args.thread, before=before)
+        finally:
+            raw.close()
+        print(f"deleted {rn} raw prompts")
     return EXIT_OK
 
 
@@ -1158,6 +1327,7 @@ def cmd_data_list(args) -> int:
             ["scan_cursors", str(store.count("scan_cursors"))],
             ["diagnostics", str(store.count("diagnostics"))],
             ["source_cursors", str(store.count("source_cursors"))],
+            ["prompt_facts", str(store.prompt_fact_count())],
         ],
     ))
     print(f"event range: {fmt_ts(first)} .. {fmt_ts(last)}")
@@ -1173,8 +1343,20 @@ def cmd_data_delete(args) -> int:
         except LookupError as exc:
             _err(str(exc))
             return EXIT_FATAL
+        thread_ids = [r["thread_id"] for r in store.query(
+            "SELECT DISTINCT thread_id FROM events WHERE project_id=? AND thread_id IS NOT NULL", (pid,)
+        )]
         n = store.delete_project(pid)
-        print(f"deleted {n} records (project {pid})")
+        raw_deleted = 0
+        from .prompts import RawPromptStore, raw_store_path
+        raw_path = raw_store_path(cfg.database)
+        if os.path.exists(raw_path):
+            raw = RawPromptStore(raw_path)
+            try:
+                raw_deleted = raw.delete_threads(thread_ids)
+            finally:
+                raw.close()
+        print(f"deleted {n} records (project {pid}, raw prompts {raw_deleted})")
         return EXIT_OK
     if args.before:
         try:
@@ -1182,8 +1364,17 @@ def cmd_data_delete(args) -> int:
         except ValueError as exc:
             _err(str(exc))
             return EXIT_FATAL
+        raw_deleted = 0
+        from .prompts import RawPromptStore, raw_store_path
+        raw_path = raw_store_path(cfg.database)
+        if os.path.exists(raw_path):
+            raw = RawPromptStore(raw_path)
+            try:
+                raw_deleted = raw.delete(before=boundary, event_time=True)
+            finally:
+                raw.close()
         n = store.delete_before(boundary)
-        print(f"deleted {n} events before {boundary}")
+        print(f"deleted {n} events before {boundary} (raw prompts {raw_deleted})")
         return EXIT_OK
     _err("data delete 需要 --project P 或 --before DATE")
     return EXIT_FATAL
@@ -1195,6 +1386,17 @@ def cmd_data_purge(args) -> int:
         return EXIT_FATAL
     cfg, store = _bootstrap(args)
     store.purge()
+    # PRD-V3.3 §3：data purge --yes 必须同时清理 raw_local 隔离存储
+    raw_path = None
+    from .prompts import raw_store_path
+    raw_path = raw_store_path(cfg.database)
+    if os.path.exists(raw_path):
+        from .prompts import RawPromptStore
+        raw = RawPromptStore(raw_path)
+        try:
+            raw.purge()
+        finally:
+            raw.close()
     print("observer 数据已清空（Codex 原始日志未受影响）")
     return EXIT_OK
 
@@ -1339,6 +1541,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("probe", cmd_probe, help="探测 V3 数据源（Skills/Plugins/Browser）")
     p.add_argument("--json", action="store_true")
+
+    p = add("prompt", None, help="Prompt 证据（脱敏摘要，PRD-V3.3）")
+    psub = p.add_subparsers(dest="sub", required=True)
+    pst = psub.add_parser("status", help="记录模式与事实计数")
+    _add_config(pst)
+    pst.set_defaults(fn=cmd_prompt_status)
+    pli = psub.add_parser("list", help="会话的 prompt 脱敏事实")
+    pli.add_argument("--thread", required=True, help="THREAD_ID")
+    pli.add_argument("--json", action="store_true")
+    _add_config(pli)
+    pli.set_defaults(fn=cmd_prompt_list)
+    psh = psub.add_parser("show", help="按 Turn 查看原文（仅 raw_local，隔离存储）")
+    psh.add_argument("--thread", required=True, help="THREAD_ID")
+    psh.add_argument("--turn", required=True, help="TURN_ID")
+    psh.add_argument("--json", action="store_true")
+    _add_config(psh)
+    psh.set_defaults(fn=cmd_prompt_show)
+    ppu = psub.add_parser("purge", help="删除 prompt 事实")
+    ppu.add_argument("--thread", help="只删除该会话")
+    ppu.add_argument("--before", help="ISO 日期，删除早于该日界的事实")
+    _add_config(ppu)
+    ppu.set_defaults(fn=cmd_prompt_purge)
 
     p = add("capabilities", None, help="能力清单（Skills/Plugins）")
     csub = p.add_subparsers(dest="sub", required=True)

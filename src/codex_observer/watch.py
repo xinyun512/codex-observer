@@ -21,7 +21,10 @@ from typing import Callable
 from .attribution import ProjectResolver
 from .config import Config
 from .sources.logs import scan_logs
+from .sources.browser import browser_candidate_paths, scan_browser_events
+from .sources.plugins import PluginAdapter
 from .sources.rollout import RolloutScanner
+from .sources.skills import SkillAdapter
 from .store import EventStore
 
 DEFAULT_INTERVAL = 2.0
@@ -87,6 +90,12 @@ class WatchEngine:
         self.emit = emit or (lambda line: print(line, flush=True))
 
         self._resolver = ProjectResolver(cfg.projects)
+        # V3.3-C：raw_local 时打开独立原文库（用户私有），并在扫描后执行保留期清理
+        self._raw_store = None
+        if cfg.recording_prompt == "raw_local":
+            from .prompts import open_raw_store
+            self._raw_store = open_raw_store(cfg)
+            self._raw_store.enforce_retention(cfg.prompt_retention_days)
         self._fp: tuple | None = None
         self._wm_diag: int | None = None  # diagnostics rowid 水位线（基线后建立）
         self._wm_evt: int | None = None
@@ -105,7 +114,7 @@ class WatchEngine:
     # ---- 探测 ----
 
     def _fingerprint(self) -> tuple:
-        """源探测指纹：rollout 文件 (name, mtime_ns, size) 集合 + logs (mtime, size, ino)。"""
+        """源探测指纹：rollout、logs 和已启用 Browser 事件文件。"""
         rollout = None
         if self.want_rollout and self.source_dir:
             try:
@@ -125,7 +134,46 @@ class WatchEngine:
                 logs = (st.st_mtime_ns, st.st_size, st.st_ino)
             except OSError:
                 logs = None
-        return (rollout, logs)
+        inventory = None
+        if self.cfg.recording_inventory == "enabled":
+            from .sources.probe import DEFAULT_PLUGINS_CANDIDATES, DEFAULT_SKILLS_CANDIDATES
+            entries = []
+            paths = list(self.cfg.sources_skills) + list(self.cfg.sources_plugins)
+            paths += [p for _cat, p in DEFAULT_SKILLS_CANDIDATES + DEFAULT_PLUGINS_CANDIDATES]
+            for directory in paths:
+                try:
+                    path = os.path.abspath(os.path.expanduser(directory))
+                    if os.path.isdir(path):
+                        # Directory mtime is not guaranteed to change when an
+                        # existing manifest is edited; fingerprint manifests.
+                        for root, _dirs, files in os.walk(path):
+                            for name in sorted(files):
+                                if name not in {"manifest.json", "skill.toml", "plugin.toml"}:
+                                    continue
+                                manifest_path = os.path.join(root, name)
+                                st = os.stat(manifest_path)
+                                entries.append((manifest_path, st.st_mtime_ns, st.st_size, st.st_ino))
+                    else:
+                        st = os.stat(path)
+                        entries.append((path, st.st_mtime_ns, st.st_ino))
+                except OSError:
+                    continue
+            inventory = tuple(sorted(entries))
+        browser = None
+        if self.cfg.recording_browser == "observed":
+            from .sources.browser import browser_candidate_paths
+            entries = []
+            for directory in browser_candidate_paths(self.cfg.sources_browser_events):
+                try:
+                    for name in os.listdir(os.path.abspath(os.path.expanduser(directory))):
+                        if name.endswith(".jsonl"):
+                            path = os.path.join(os.path.abspath(os.path.expanduser(directory)), name)
+                            st = os.stat(path)
+                            entries.append((path, st.st_mtime_ns, st.st_size, st.st_ino))
+                except OSError:
+                    continue
+            browser = tuple(sorted(entries))
+        return (rollout, logs, inventory, browser)
 
     # ---- 单轮 ----
 
@@ -156,7 +204,10 @@ class WatchEngine:
             if self.source_dir is None:
                 warning = "rollout 数据源缺失"
             else:
-                stats = RolloutScanner(self.store, self._resolver).scan(self.source_dir)
+                stats = RolloutScanner(
+                    self.store, self._resolver, prompt_mode=self.cfg.recording_prompt,
+                    raw_store=self._raw_store,
+                ).scan(self.source_dir)
                 if not baseline:  # 基线插入属历史，不计入会话统计
                     self.events_inserted += stats.events_inserted
                 if stats.files_replaced:
@@ -177,6 +228,12 @@ class WatchEngine:
                     result.replaced.append("logs")
                     result.suppressed += stats.diagnostics_inserted
                     replaced_diag = True
+
+        if self.cfg.recording_inventory == "enabled" and (baseline or result.scanned):
+            SkillAdapter(self.store).scan_and_save(custom_paths=self.cfg.sources_skills or None)
+            PluginAdapter(self.store).scan_and_save(custom_paths=self.cfg.sources_plugins or None)
+        if self.cfg.recording_browser == "observed" and (baseline or result.scanned):
+            scan_browser_events(self.store, browser_candidate_paths(self.cfg.sources_browser_events))
 
         # 水位线：基线 tick 只建线不取行；重扫源对应表直接重置（积压不回放）
         wm_diag = _max_rowid(self.store, "diagnostics")

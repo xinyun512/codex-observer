@@ -121,6 +121,10 @@ def _count_manifests(path: str, category: str) -> int:
     except OSError:
         return 0
 
+    if category == CATEGORY_BROWSER_EVENTS:
+        # Browser 源是 JSONL/CDP 事件流，不使用 manifest。
+        return sum(1 for name in entries if name.endswith(".jsonl") and os.path.isfile(os.path.join(path, name)))
+
     # 检查根目录是否有 manifest
     for mf in MANIFEST_FILES:
         if mf in entries:

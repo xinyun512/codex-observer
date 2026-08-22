@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -93,6 +94,17 @@ _PAGE = """<!doctype html>
   .task-action { margin: 9px 0 5px; color: #c9d1d9; overflow-wrap: anywhere; }
   .task-meta { color: #8b949e; font-size: 12px; overflow-wrap: anywhere; }
   .task-detail { grid-column: 1 / -1; border-top: 1px solid #30363d; padding-top: 12px; }
+  .review-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .review-kpi { background: #0d1117; border: 1px solid #30363d; padding: 8px; min-width: 0; }
+  .review-kpi b { display: block; color: #f0f6fc; font-size: 15px; }
+  .review-kpi span { color: #8b949e; font-size: 11px; }
+  .review-conclusion { border-left: 3px solid #58a6ff; background: #0d1117; padding: 8px 10px; margin-bottom: 10px; color: #c9d1d9; }
+  .review-section { margin-top: 10px; color: #8b949e; font-size: 12px; }
+  .review-list { display: grid; gap: 4px; margin-top: 5px; }
+  .review-item { display: grid; grid-template-columns: 76px 1fr auto; gap: 8px; padding: 5px 0; border-bottom: 1px solid #21262d; }
+  .review-item:last-child { border-bottom: 0; }
+  .review-ref { color: #6e7681; font-size: 11px; }
+  @media (max-width: 600px) { .review-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } .review-item { grid-template-columns: 64px 1fr; } .review-ref { grid-column: 2; } }
   .activity { display: grid; grid-template-columns: 82px 86px 1fr auto; gap: 8px; padding: 6px 0;
               border-bottom: 1px solid #21262d; align-items: baseline; }
   .activity:last-child { border-bottom: 0; }
@@ -213,6 +225,17 @@ _PAGE = """<!doctype html>
 
   <div class="grid">
     <div class="panel">
+      <h2>能力清单 <span class="tmeta">已安装与已观测分开</span></h2>
+      <div class="table-wrap"><table><thead><tr><th>类型</th><th>名称</th><th>版本</th><th>状态</th><th>证据</th></tr></thead><tbody id="inventory"></tbody></table></div>
+    </div>
+    <div class="panel">
+      <h2>项目趋势</h2>
+      <div id="trend" class="hint"></div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
       <h2>诊断流 <span class="tmeta" id="diag-count"></span></h2>
       <div class="chips"><span id="lvChips"></span><span class="sep"></span><span id="rgChips"></span><select id="kindSel"><option value="">全部 kind</option></select></div>
       <div class="hint">unlinked（未关联）= 源日志缺少 call_id/turn_id 关联键，规则不伪造归属；call_id 与锚点仅 direct/inferred 行有值。</div>
@@ -235,7 +258,7 @@ _PAGE = """<!doctype html>
     </div>
   </div>
 </main>
-<footer>codex-observer · V2 预览 · 数据每 5s 自动刷新</footer>
+<footer>codex-observer · V3 个人复盘工作台 · 数据每 5s 自动刷新</footer>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c =>
@@ -280,16 +303,47 @@ function fmtDuration(ms) {
   if (ms < 3600000) return Math.round(ms / 60000) + ' 分钟';
   return (ms / 3600000).toFixed(1) + ' 小时';
 }
+function reviewRef(a) {
+  const r = a && a.source_ref;
+  return r && r.file ? esc(r.file) + (r.line ? ':' + r.line : '') : '';
+}
 function renderTaskDetail(task) {
   if (!task) return '<div class="tmeta">加载任务详情…</div>';
-  const acts = task.activities.map(a => `<div class="activity">` +
-    `<span class="mono tmeta">${fmtTs(a.started_at)}</span>` +
-    `<span class="mono">${esc(a.activity_type)}</span>` +
-    `<span>${esc(a.label)}${a.evidence_level !== 'direct' ? ' · ' + esc(a.evidence_level) : ''}</span>` +
-    `<span class="mono ${a.status === 'failed' ? 'st-failed' : ''}">${esc(a.status || 'unknown')}</span></div>`
-  ).join('') || '<span class="tmeta">暂无可确认的工具、MCP 或诊断活动</span>';
-  return `<div class="task-detail"><div class="task-meta">${task.turns.length} 回合 · ` +
-    `诊断 ${task.diagnostics_summary.total} · thread <span class="mono">${esc(task.thread_id)}</span></div>` + acts + `</div>`;
+  const activities = task.activities || [];
+  const actions = activities.filter(a => a.activity_type !== 'diagnostic');
+  const diagnostics = activities.filter(a => a.activity_type === 'diagnostic');
+  const groups = {};
+  actions.forEach(a => {
+    const key = `${a.activity_type}:${a.activity_name || 'unknown'}`;
+    const g = groups[key] || (groups[key] = {type: a.activity_type, name: a.activity_name || 'unknown', total: 0, failed: 0, duration: 0, n: 0});
+    g.total++; if (['failed', 'timeout', 'dangling'].includes(a.status)) g.failed++;
+    if (a.duration_ms != null) { g.duration += a.duration_ms; g.n++; }
+  });
+  const grouped = Object.values(groups).sort((a, b) => b.total - a.total).slice(0, 12);
+  const diagGroups = {};
+  diagnostics.forEach(a => {
+    const code = (a.metadata && a.metadata.diagnostic_code) || a.activity_name || 'unknown';
+    const g = diagGroups[code] || (diagGroups[code] = {name: code, total: 0, evidence: {}});
+    g.total++; g.evidence[a.evidence_level] = (g.evidence[a.evidence_level] || 0) + 1;
+  });
+  const diagSummary = Object.values(diagGroups).sort((a, b) => b.total - a.total).slice(0, 8);
+  const conclusion = task.status === 'failed' ? '任务以失败状态结束，请优先检查失败前最后动作和失败诊断。' :
+    task.status === 'possible_stuck' ? '任务可能卡住，最后回合或工具调用没有确认结束。' :
+    task.diagnostics_summary.total ? '任务完成，但过程中出现诊断事件，建议复盘重试、路由错误或未关联记录。' : '任务完成，当前没有可确认的异常诊断。';
+  const summary = `<div class="review-summary">` +
+    `<div class="review-kpi"><b>${esc(TASK_NAME[task.status] || task.status)}</b><span>任务结果</span></div>` +
+    `<div class="review-kpi"><b>${fmtDuration(task.duration_ms)}</b><span>总耗时</span></div>` +
+    `<div class="review-kpi"><b>${actions.length}</b><span>工具/MCP/Browser 动作</span></div>` +
+    `<div class="review-kpi"><b>${diagnostics.length}</b><span>诊断事件</span></div></div>`;
+  const groupedHtml = grouped.map(g => `<div class="review-item"><span class="mono">${esc(g.type)}</span><span>${esc(g.name)}${g.failed ? ' · 失败/未完成 ' + g.failed : ''}</span><span class="review-ref">${g.total} 次${g.n ? ' · 均 ' + Math.round(g.duration / g.n) + 'ms' : ''}</span></div>`).join('') || '<span class="tmeta">暂无可确认的工具、MCP 或 Browser 动作</span>';
+  const diagHtml = diagSummary.map(g => `<div class="review-item"><span class="mono">diagnostic</span><span>${esc(g.name)}</span><span class="review-ref">${g.total} 次 · ${Object.entries(g.evidence).map(([k, v]) => esc(k) + ' ' + v).join(' / ')}</span></div>`).join('') || '<span class="tmeta">暂无诊断事件</span>';
+  const recent = actions.slice(-8).map(a => `<div class="review-item"><span class="mono tmeta">${fmtTs(a.started_at)}</span><span>${esc(a.label || a.activity_name || '动作')}${a.evidence_level !== 'direct' ? ' · ' + esc(a.evidence_level) : ''}</span><span class="review-ref">${esc(a.status || 'unknown')} ${reviewRef(a)}</span></div>`).join('') || '<span class="tmeta">暂无最近动作</span>';
+  return `<div class="task-detail">${summary}<div class="review-conclusion">${conclusion}</div>` +
+    `<div class="task-meta">${task.turns.length} 回合 · 直接证据 ${task.evidence_summary.direct} · 未关联 ${task.evidence_summary.unlinked} · thread <span class="mono">${esc(task.thread_id)}</span></div>` +
+    `<div class="review-section">任务意图</div><div class="review-list" id="intent-${esc(task.thread_id)}"><span class="tmeta">加载中…</span></div>` +
+    `<div class="review-section">动作汇总</div><div class="review-list">${groupedHtml}</div>` +
+    `<div class="review-section">诊断汇总</div><div class="review-list">${diagHtml}</div>` +
+    `<div class="review-section">最近动作（最多 8 条）</div><div class="review-list">${recent}</div></div>`;
 }
 function renderTasks(rows) {
   $('tasks').innerHTML = rows.map(t => {
@@ -304,13 +358,68 @@ function renderTasks(rows) {
       (open ? renderTaskDetail(taskCache.get(t.thread_id)) : '');
   }).join('') || '<div class="empty">暂无可展示任务</div>';
 }
+const intentCache = new Map();
+function renderIntent(d) {
+  if (!d || !d.recorded) {
+    const reason = d && d.mode === 'disabled' ? '未记录 Prompt（recording.prompt=disabled）'
+      : (d && d.reason) || '未记录 Prompt';
+    return `<span class="tmeta">${esc(reason)}</span>`;
+  }
+  const tags = Object.entries(d.structure_tags || {}).map(([k, v]) => `${esc(k)} ${v}`).join(' · ');
+  const sens = Object.entries(d.sensitive_labels || {}).map(([k, v]) => `${esc(k)} ${v}`).join(' · ');
+  const turns = (d.turns || []).filter(t => t.turn_id)
+    .map(t => `turn <span class="mono">${esc(t.turn_id.slice(0, 8))}</span> × ${t.count}`).join('，');
+  let html = `<div class="review-item"><span class="mono">digest</span>` +
+    `<span>${d.message_count} 条消息 · ${d.char_total} 字符 · 约 ${d.token_estimate_total} tokens</span>` +
+    `<span class="review-ref">${fmtTs(d.first_at)} ~ ${fmtTs(d.last_at)}</span></div>` +
+    (tags ? `<div class="review-item"><span class="mono tmeta">结构</span><span>${tags}</span><span></span></div>` : '') +
+    (sens ? `<div class="review-item"><span class="mono tmeta">敏感标签</span><span>${sens}</span><span></span></div>` : '');
+  if (d.mode === 'raw_local' && d.raw_available) {
+    // raw_local：默认只显示“存在本地原文”，点击查看前需二次确认（PRD-V3.3 §1.3）
+    html += `<div class="review-item"><span class="mono tmeta">原文</span><span>本地原文可用</span><span></span></div>` +
+      (d.turns || []).filter(t => t.turn_id).map(t =>
+        `<div class="review-item"><span class="mono tmeta">${esc(t.turn_id.slice(0, 8))}</span>` +
+        `<span><button class="chip" data-raw-thread="${esc(d.thread_id)}" data-raw-turn="${esc(t.turn_id)}">查看原文</button></span>` +
+        `<span class="review-ref" data-raw-slot="${esc(t.turn_id)}"></span></div>`).join('');
+    return html;
+  }
+  html += (turns ? `<div class="review-item"><span class="mono tmeta">Turn 对齐</span><span>${turns}</span><span></span></div>` : '') +
+    `<div class="tmeta">digest 模式只保存脱敏元数据，原文不可查看</div>`;
+  return html;
+}
+async function loadRawPrompt(tid, turn) {
+  // 二次确认：只有用户明确确认后才请求并展示原文
+  if (!confirm('将显示该 Turn 的 prompt 原文（仅本地隔离存储，不会外传）。确认查看？')) return;
+  const slot = document.querySelector(`[data-raw-slot="${turn}"]`);
+  try {
+    const d = await fetch(`/api/task/${tid}/prompt/${turn}`).then(r => {
+      if (!r.ok) throw new Error('unavailable');
+      return r.json();
+    });
+    const text = (d.prompts || []).map(p => esc(p.body)).join('\n\n');
+    if (slot) slot.innerHTML = `<pre class="mono" style="white-space:pre-wrap;margin:4px 0">${text}</pre>`;
+  } catch {
+    if (slot) slot.textContent = '原文不可用';
+  }
+}
+async function loadIntent(tid) {
+  if (!intentCache.has(tid)) {
+    try { intentCache.set(tid, await fetch('/api/task/' + tid + '/prompt-summary').then(r => r.json())); }
+    catch { intentCache.set(tid, null); }
+  }
+  const el = document.getElementById('intent-' + tid);
+  if (el) el.innerHTML = renderIntent(intentCache.get(tid));
+}
 async function toggleTask(tid) {
   openTask = openTask === tid ? '' : tid;
   renderTasks(lastTasks);
-  if (openTask && !taskCache.has(tid)) {
-    try { taskCache.set(tid, await fetch('/api/task/' + tid).then(r => r.json())); }
-    catch { taskCache.set(tid, {activities: [], turns: [], diagnostics_summary: {total: 0}, thread_id: tid}); }
-    renderTasks(lastTasks);
+  if (openTask) {
+    loadIntent(tid);
+    if (!taskCache.has(tid)) {
+      try { taskCache.set(tid, await fetch('/api/task/' + tid).then(r => r.json())); }
+      catch { taskCache.set(tid, {activities: [], turns: [], diagnostics_summary: {total: 0}, thread_id: tid}); }
+      renderTasks(lastTasks);
+    }
   }
 }
 function renderCapabilities(rows) {
@@ -320,6 +429,13 @@ function renderCapabilities(rows) {
     `<td class="mono ${r.failed ? 'st-failed' : ''}">${r.failed}</td>` +
     `<td class="mono">${r.avg_duration_ms == null ? '—' : r.avg_duration_ms + 'ms'}</td></tr>`
   ).join('') || '<tr><td colspan="6" class="empty">暂无能力调用</td></tr>';
+}
+function renderInventory(rows) {
+  $('inventory').innerHTML = rows.slice(0, 12).map(r =>
+    `<tr><td>${esc(r.capability_type)}</td><td>${esc(r.name)}</td>` +
+    `<td>${esc(r.version || '—')}</td><td>${esc(r.usage_status)}</td>` +
+    `<td>${esc(r.evidence_level)}</td></tr>`
+  ).join('') || '<tr><td colspan="5" class="empty">暂无安装清单</td></tr>';
 }
 
 function diagRow(r, isFresh) {
@@ -419,6 +535,8 @@ async function toggleThread(tid) {
 
 let lastThreads = [];
 document.addEventListener('click', e => {
+  const rawBtn = e.target.closest('[data-raw-turn]');
+  if (rawBtn) { loadRawPrompt(rawBtn.dataset.rawThread, rawBtn.dataset.rawTurn); return; }
   const task = e.target.closest('[data-task]');
   if (task) { toggleTask(task.dataset.task); return; }
   const tr = e.target.closest('tr.thread');
@@ -456,13 +574,15 @@ function renderChips(levels) {
 
 async function refresh() {
   try {
-    const [s, d, t, c] = await Promise.all([
+    const [s, d, t, c, i, tr] = await Promise.all([
       fetch('/api/summary').then(r => r.json()),
       fetch('/api/diagnostics?limit=' + diagLimit + '&offset=' + diagOffset +
         '&since=' + encodeURIComponent(sinceIso()) + '&kind=' + encodeURIComponent(kindFilter) +
         '&level=' + encodeURIComponent(filter === 'all' ? '' : filter)).then(r => r.json()),
       fetch('/api/tasks?limit=8&sort=attention').then(r => r.json()),
       fetch('/api/capabilities').then(r => r.json()),
+      fetch('/api/capabilities/inventory?limit=12').then(r => r.json()),
+      fetch('/api/analytics/trends?group_by=project').then(r => r.json()),
     ]);
     $('dot').className = 'dot';
     const health = s.watch || {};
@@ -475,7 +595,7 @@ async function refresh() {
       ` · ${s.watch_ticks} ticks/${s.watch_scans} scans · v${s.parser_version}`;
     $('cards').innerHTML = [
       ['事件总数', s.events_total, false],
-      ['失败事件', s.events_failed, s.events_failed > 0],
+      ['失败工具事件', s.events_failed, s.events_failed > 0],
       ['诊断总数', s.diagnostics_total, false],
       ['任务数量', t.total, false],
     ].map(([l, n, bad]) =>
@@ -496,6 +616,10 @@ async function refresh() {
     lastTasks = t.rows;
     renderTasks(lastTasks);
     renderCapabilities(c.rows || []);
+    renderInventory(i.data || []);
+    $('trend').innerHTML = (tr.data || []).slice(0, 8).map(r =>
+      `${esc(r.group_name)}：${r.task_count} 个任务，完成率 ${r.success_rate == null ? '—' : Math.round(r.success_rate * 100) + '%'}，平均 ${r.avg_duration_ms == null ? '—' : fmtDuration(r.avg_duration_ms)}<br>`
+    ).join('') || '暂无趋势数据';
   } catch (err) {
     $('dot').className = 'dot off';
     $('status').textContent = '连接断开，重试中…';
@@ -679,7 +803,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(data)
             return
         if url.path.startswith("/api/task/"):
-            # /api/task/<id>/graph 或 /api/task/<id>
+            # /api/task/<id>/graph、/api/task/<id>/prompt-summary、
+            # /api/task/<id>/prompt/<turn_id> 或 /api/task/<id>
             parts = url.path.rsplit("/", 2)
             if len(parts) == 3 and parts[-1] == "graph":
                 tid = parts[-2]
@@ -689,6 +814,65 @@ class _Handler(BaseHTTPRequestHandler):
                     self._send(404, b"not found", "text/plain")
                     return
                 self._json({"meta": {"thread_id": tid}, "data": data})
+                return
+            if len(parts) == 3 and parts[-1] == "prompt-summary":
+                # PRD-V3.3 §5：所有模式可用，disabled 只返回未记录状态
+                tid = parts[-2]
+                mode = getattr(srv.cfg, "recording_prompt", "disabled")
+                if mode == "disabled":
+                    self._json({
+                        "thread_id": tid, "mode": mode, "recorded": False,
+                        "reason": "recording.prompt=disabled",
+                    })
+                    return
+                with srv.lock:
+                    data = srv.store.prompt_summary(tid)
+                data["mode"] = mode
+                data["recorded"] = data["message_count"] > 0
+                if not data["recorded"]:
+                    data["reason"] = "该会话没有可确认的用户消息事件"
+                elif mode == "raw_local":
+                    # raw_local：默认只显示“存在本地原文”标识（§1.3）
+                    from .prompts import open_raw_store
+                    raw = open_raw_store(srv.cfg)
+                    try:
+                        data["raw_available"] = bool(raw and raw.has_thread(tid))
+                    finally:
+                        if raw is not None:
+                            raw.close()
+                self._json(data)
+                return
+            if len(parts) == 3 and parts[-2] == "prompt":
+                # 原文 API 只在 raw_local 下可用；仅精确 thread+turn 查询，
+                # 不支持模糊搜索、批量导出或跨项目查询（§5）
+                mode = getattr(srv.cfg, "recording_prompt", "disabled")
+                if mode != "raw_local":
+                    self._send(403, b"raw prompt unavailable", "text/plain")
+                    return
+                tid, turn = url.path.rsplit("/", 3)[-3], parts[-1]
+                from .prompts import open_raw_store
+                raw = open_raw_store(srv.cfg)
+                if raw is None:
+                    self._send(403, b"raw prompt unavailable", "text/plain")
+                    return
+                try:
+                    rows = raw.get_by_turn(tid, turn)
+                finally:
+                    raw.close()
+                if not rows:
+                    self._send(404, b"not found", "text/plain")
+                    return
+                self._json({
+                    "thread_id": tid,
+                    "turn_id": turn,
+                    "prompts": [
+                        {
+                            "id": r["id"], "timestamp": r["timestamp"],
+                            "prompt_hash": r["prompt_hash"], "body": r["body"],
+                        }
+                        for r in rows
+                    ],
+                })
                 return
             tid = url.path.rsplit("/", 1)[-1]
             with srv.lock:
@@ -834,6 +1018,40 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(404, b"not found", "text/plain")
 
+    def do_DELETE(self) -> None:
+        url = urlparse(self.path)
+        qs = parse_qs(url.query)
+        if url.path == "/api/prompt":
+            # PRD-V3.3 §5：删除 prompt 事实；不允许无条件全量（请用 data purge）
+            srv = self.server
+            thread_id = qs.get("thread_id", [""])[0] or None
+            before = qs.get("before", [""])[0] or None
+            if before is not None:
+                try:
+                    datetime.fromisoformat(before.replace("Z", "+00:00"))
+                except ValueError:
+                    self._send(400, b"invalid before", "text/plain")
+                    return
+            if thread_id is None and before is None:
+                self._send(400, b"thread_id or before required", "text/plain")
+                return
+            with srv.lock:
+                deleted = srv.store.prompt_delete(thread_id=thread_id, before=before)
+            raw_deleted = 0
+            # Also clean a stale isolated store after the recording mode is
+            # switched away from raw_local.
+            from .prompts import RawPromptStore, raw_store_path
+            raw_path = raw_store_path(srv.store.path)
+            if os.path.exists(raw_path):
+                raw = RawPromptStore(raw_path)
+                try:
+                    raw_deleted = raw.delete(thread_id=thread_id, before=before, event_time=True)
+                finally:
+                    raw.close()
+            self._json({"deleted": deleted, "raw_deleted": raw_deleted})
+            return
+        self._send(404, b"not found", "text/plain")
+
 
 def serve_forever(store, cfg, *, port: int = DEFAULT_PORT, interval: float = 2.0,
                   source: str = "all", source_dir=None) -> int:
@@ -843,7 +1061,22 @@ def serve_forever(store, cfg, *, port: int = DEFAULT_PORT, interval: float = 2.0
         store, cfg, interval=interval, source=source,
         source_dir=source_dir, emit=lambda _line: None,  # Web 模式不滚动终端
     )
-    httpd = _Server(("127.0.0.1", port), _Handler, store=store, engine=engine, lock=lock, cfg=cfg)
+    requested_port = port
+    bind_error = None
+    # A previous local observer process is common during development. Pick the
+    # next free loopback port instead of failing before the UI can start.
+    for candidate in range(port, min(port + 21, 65536)):
+        try:
+            httpd = _Server(("127.0.0.1", candidate), _Handler,
+                            store=store, engine=engine, lock=lock, cfg=cfg)
+            port = candidate
+            break
+        except OSError as exc:
+            bind_error = exc
+    else:
+        raise bind_error or OSError(f"无法绑定 127.0.0.1:{requested_port}")
+    if port != requested_port:
+        print(f"端口 {requested_port} 已占用，自动切换到 {port}", flush=True)
     stop = threading.Event()
 
     def _ticker() -> None:

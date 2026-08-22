@@ -135,7 +135,7 @@ level = "metadata"  # metadata（默认）或 sanitized
 PYTHONPATH=src python3.11 -m unittest discover -s tests -t . -v
 ```
 
-测试以代码合成脱敏 fixture（F1-F9 rollout + 合成 logs 库），共 102 项验收回归：一期 28 项（增量幂等、同名替换、原子重建、隐私断言、性能锚点 83k 行全量 < 60s）+ 二期 60 项（只读适配器、三元组游标重扫、诊断证据等级与关联、trace/quality/raw show、输出快照稳定性）+ 三期 14 项（watch 轮询、失败重试、重扫积压抑制和隐私输出）。
+测试以代码合成脱敏 fixture（F1-F9 rollout + 合成 logs 库），当前共 197 项回归测试，覆盖增量幂等、只读适配器、诊断关联、watch、V3 能力清单、Browser 观测、Prompt digest/raw_local、任务图、趋势分析和隐私断言。
 
 ```text
 src/codex_observer/
@@ -231,7 +231,9 @@ Core design constraint — see [docs/PRIVACY.md](docs/PRIVACY.md) (Chinese):
 PYTHONPATH=src python3.11 -m unittest discover -s tests -t . -v
 ```
 
-111 acceptance tests with code-generated, sanitized fixtures (F1-F9 rollouts plus a synthetic logs DB): Phase 1 covers incremental idempotency, file replacement, atomic rebuild, privacy assertions, and a performance anchor (83k-line full scan < 60s); Phase 2 adds the read-only adapter, triple-cursor rescans, diagnostic evidence levels and correlation, trace/quality/raw show, and output snapshot stability; Phase 3 covers watch polling, retry after unchanged-source failures, backlog suppression, and private output; Phase 4 covers local API filtering, pagination, watch health projection, and V2 task/activity/search/analysis APIs.
+197 regression tests use code-generated, sanitized fixtures (F1-F9 rollouts plus a synthetic logs DB), covering incremental idempotency, read-only adapters, diagnostic correlation, watch polling, V3 capability inventory, Browser observation, Prompt digest/raw_local isolation, task graphs, trend analysis, and privacy assertions.
+
+When the default `8787` port is occupied, `serve` automatically selects the next available loopback port and prints the actual URL. Use `--port N` to request a specific starting port.
 
 ### Status & non-goals
 
