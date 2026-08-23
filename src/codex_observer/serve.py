@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -23,6 +24,7 @@ from .queries import (
     parser_compatibility,
     personal_analysis,
     search_metadata,
+    session_review,
     task_graph,
     task_list,
     task_show,
@@ -100,6 +102,17 @@ _PAGE = """<!doctype html>
   .review-kpi span { color: #8b949e; font-size: 11px; }
   .review-conclusion { border-left: 3px solid #58a6ff; background: #0d1117; padding: 8px 10px; margin-bottom: 10px; color: #c9d1d9; }
   .review-section { margin-top: 10px; color: #8b949e; font-size: 12px; }
+  .prompt-message { margin-top: 8px; padding: 8px 10px; background: #0d1117; border: 1px solid #21262d; border-radius: 6px; }
+  .prompt-message b { color: #58a6ff; font-size: 12px; }
+  .prompt-message pre { margin: 5px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: #c9d1d9; font-size: 12px; line-height: 1.5; }
+  .session-review { margin-top: 12px; border: 1px solid #30363d; border-radius: 6px; overflow: hidden; }
+  .session-review-head { padding: 10px 12px; background: #161b22; display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+  .session-review-title { color: #f0f6fc; font-weight: 650; }
+  .session-turn { padding: 10px 12px; border-top: 1px solid #21262d; }
+  .session-turn:first-child { border-top: 0; }
+  .session-turn-head { display: flex; justify-content: space-between; gap: 8px; color: #c9d1d9; }
+  .session-turn-actions { margin-top: 7px; display: grid; gap: 4px; }
+  .session-action { display: flex; gap: 8px; align-items: baseline; font-size: 12px; }
   .review-list { display: grid; gap: 4px; margin-top: 5px; }
   .review-item { display: grid; grid-template-columns: 76px 1fr auto; gap: 8px; padding: 5px 0; border-bottom: 1px solid #21262d; }
   .review-item:last-child { border-bottom: 0; }
@@ -198,7 +211,7 @@ _PAGE = """<!doctype html>
 <body>
 <header>
   <span class="logo">codex-observer</span>
-  <span class="meta">本地观测台 · 仅 127.0.0.1 · 正文永不离开数据库</span>
+  <span class="meta">Codex 会话复盘 · 仅 127.0.0.1 · 正文永不离开数据库</span>
   <span class="right">
     <span id="dot" class="dot off"></span>
     <span id="status" class="mono">连接中…</span>
@@ -214,7 +227,7 @@ _PAGE = """<!doctype html>
   </div>
 
   <div class="panel">
-    <h2>最近任务 <span class="tmeta">按需要关注优先，点击查看执行活动</span></h2>
+      <h2>最近会话 <span id="task-count" class="tmeta">共 0 个</span> <span class="tmeta">点击查看执行过程与复盘结论</span></h2>
     <div class="task-list" id="tasks"></div>
   </div>
 
@@ -310,6 +323,7 @@ function reviewRef(a) {
 function renderTaskDetail(task) {
   if (!task) return '<div class="tmeta">加载任务详情…</div>';
   const activities = task.activities || [];
+  const review = task.review || {};
   const actions = activities.filter(a => a.activity_type !== 'diagnostic');
   const diagnostics = activities.filter(a => a.activity_type === 'diagnostic');
   const groups = {};
@@ -327,9 +341,9 @@ function renderTaskDetail(task) {
     g.total++; g.evidence[a.evidence_level] = (g.evidence[a.evidence_level] || 0) + 1;
   });
   const diagSummary = Object.values(diagGroups).sort((a, b) => b.total - a.total).slice(0, 8);
-  const conclusion = task.status === 'failed' ? '任务以失败状态结束，请优先检查失败前最后动作和失败诊断。' :
+  const conclusion = review.conclusion || (task.status === 'failed' ? '任务以失败状态结束，请优先检查失败前最后动作和失败诊断。' :
     task.status === 'possible_stuck' ? '任务可能卡住，最后回合或工具调用没有确认结束。' :
-    task.diagnostics_summary.total ? '任务完成，但过程中出现诊断事件，建议复盘重试、路由错误或未关联记录。' : '任务完成，当前没有可确认的异常诊断。';
+    task.diagnostics_summary.total ? '任务完成，但过程中出现诊断事件，建议复盘重试、路由错误或未关联记录。' : '任务完成，当前没有可确认的异常诊断。');
   const summary = `<div class="review-summary">` +
     `<div class="review-kpi"><b>${esc(TASK_NAME[task.status] || task.status)}</b><span>任务结果</span></div>` +
     `<div class="review-kpi"><b>${fmtDuration(task.duration_ms)}</b><span>总耗时</span></div>` +
@@ -338,25 +352,37 @@ function renderTaskDetail(task) {
   const groupedHtml = grouped.map(g => `<div class="review-item"><span class="mono">${esc(g.type)}</span><span>${esc(g.name)}${g.failed ? ' · 失败/未完成 ' + g.failed : ''}</span><span class="review-ref">${g.total} 次${g.n ? ' · 均 ' + Math.round(g.duration / g.n) + 'ms' : ''}</span></div>`).join('') || '<span class="tmeta">暂无可确认的工具、MCP 或 Browser 动作</span>';
   const diagHtml = diagSummary.map(g => `<div class="review-item"><span class="mono">diagnostic</span><span>${esc(g.name)}</span><span class="review-ref">${g.total} 次 · ${Object.entries(g.evidence).map(([k, v]) => esc(k) + ' ' + v).join(' / ')}</span></div>`).join('') || '<span class="tmeta">暂无诊断事件</span>';
   const recent = actions.slice(-8).map(a => `<div class="review-item"><span class="mono tmeta">${fmtTs(a.started_at)}</span><span>${esc(a.label || a.activity_name || '动作')}${a.evidence_level !== 'direct' ? ' · ' + esc(a.evidence_level) : ''}</span><span class="review-ref">${esc(a.status || 'unknown')} ${reviewRef(a)}</span></div>`).join('') || '<span class="tmeta">暂无最近动作</span>';
+  const turnHtml = (task.turns || []).map((turn, index) => {
+    const turnActions = actions.filter(a => a.turn_id === turn.turn_id);
+    const turnDiags = diagnostics.filter(a => a.turn_id === turn.turn_id);
+    const items = turnActions.concat(turnDiags).sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
+    const actionHtml = items.map(a => `<div class="session-action"><span class="mono tmeta">${fmtTs(a.started_at)}</span><span>${esc(a.label || a.activity_name || '动作')}</span><span class="review-ref">${esc(a.status || 'unknown')}</span></div>`).join('') || '<span class="tmeta">本回合没有已记录的工具或诊断动作</span>';
+    return `<div class="session-turn"><div class="session-turn-head"><span>Turn ${index + 1} <span class="mono tmeta">${esc((turn.turn_id || '').slice(0, 12))}</span></span><span class="${turn.status === 'success' ? 'st-ok' : 'st-failed'}">${esc(TASK_NAME[turn.status] || turn.status || '未知')}</span></div><div class="session-action tmeta">${fmtTs(turn.started)} → ${fmtTs(turn.finished)}</div><div class="session-turn-actions">${actionHtml}</div></div>`;
+  }).join('') || '<div class="session-turn"><span class="tmeta">暂无 Turn 记录</span></div>';
+  const intentHtml = task.prompt_summary ? renderIntent(task.prompt_summary) : '<span class="tmeta">加载中…</span>';
   return `<div class="task-detail">${summary}<div class="review-conclusion">${conclusion}</div>` +
     `<div class="task-meta">${task.turns.length} 回合 · 直接证据 ${task.evidence_summary.direct} · 未关联 ${task.evidence_summary.unlinked} · thread <span class="mono">${esc(task.thread_id)}</span></div>` +
-    `<div class="review-section">任务意图</div><div class="review-list" id="intent-${esc(task.thread_id)}"><span class="tmeta">加载中…</span></div>` +
+    `<div class="session-review"><div class="session-review-head"><span class="session-review-title">会话执行记录</span><span class="tmeta">Turn → 工具调用 → 诊断</span></div>${turnHtml}</div>` +
+    `<div class="review-section">会话正文</div><div class="review-list" id="intent-${esc(task.thread_id)}">${intentHtml}</div>` +
     `<div class="review-section">动作汇总</div><div class="review-list">${groupedHtml}</div>` +
     `<div class="review-section">诊断汇总</div><div class="review-list">${diagHtml}</div>` +
     `<div class="review-section">最近动作（最多 8 条）</div><div class="review-list">${recent}</div></div>`;
 }
 function renderTasks(rows) {
-  $('tasks').innerHTML = rows.map(t => {
+  const cards = rows.map(t => {
     const diagCount = Object.values(t.diagnostics).reduce((n, x) => n + x, 0);
     const open = openTask === t.thread_id;
     return `<button class="task${open ? ' open' : ''}" type="button" data-task="${esc(t.thread_id)}">` +
       `<span class="task-head"><span class="task-project">${esc(t.project_name)}</span>` +
       `<span class="task-status ${esc(t.status)}">${TASK_NAME[t.status] || t.status}</span></span>` +
-      `<span class="task-action">${esc(t.recent_action)}</span>` +
+      `<span class="task-action">会话 ${esc(t.thread_id.slice(0, 8))} · 点击打开复盘 · ${esc(t.recent_action)}</span>` +
       `<span class="task-meta">${fmtDuration(t.duration_ms)} · 工具 ${t.tool_calls} · MCP ${t.mcp_calls}` +
-      ` · 诊断 ${diagCount}${t.tool_dangling ? ' · 未完成 ' + t.tool_dangling : ''} · ${fmtTs(t.last_seen)}</span></button>` +
-      (open ? renderTaskDetail(taskCache.get(t.thread_id)) : '');
-  }).join('') || '<div class="empty">暂无可展示任务</div>';
+      ` · 诊断 ${diagCount}${t.tool_dangling ? ' · 未完成 ' + t.tool_dangling : ''} · ${fmtTs(t.last_seen)}</span></button>`;
+  }).join('');
+  const detail = openTask ? renderTaskDetail(taskCache.get(openTask)) : '';
+  $('tasks').innerHTML = cards + detail || '<div class="empty">暂无可展示任务</div>';
+  const count = document.getElementById('task-count');
+  if (count) count.textContent = `共 ${rows.length} 个`;
 }
 const intentCache = new Map();
 function renderIntent(d) {
@@ -369,7 +395,7 @@ function renderIntent(d) {
   const sens = Object.entries(d.sensitive_labels || {}).map(([k, v]) => `${esc(k)} ${v}`).join(' · ');
   const turns = (d.turns || []).filter(t => t.turn_id)
     .map(t => `turn <span class="mono">${esc(t.turn_id.slice(0, 8))}</span> × ${t.count}`).join('，');
-  let html = `<div class="review-item"><span class="mono">digest</span>` +
+  let html = `<div class="review-item"><span class="mono">${d.mode === 'raw_local' ? '本地正文' : 'digest'}</span>` +
     `<span>${d.message_count} 条消息 · ${d.char_total} 字符 · 约 ${d.token_estimate_total} tokens</span>` +
     `<span class="review-ref">${fmtTs(d.first_at)} ~ ${fmtTs(d.last_at)}</span></div>` +
     (tags ? `<div class="review-item"><span class="mono tmeta">结构</span><span>${tags}</span><span></span></div>` : '') +
@@ -379,8 +405,8 @@ function renderIntent(d) {
     html += `<div class="review-item"><span class="mono tmeta">原文</span><span>本地原文可用</span><span></span></div>` +
       (d.turns || []).filter(t => t.turn_id).map(t =>
         `<div class="review-item"><span class="mono tmeta">${esc(t.turn_id.slice(0, 8))}</span>` +
-        `<span><button class="chip" data-raw-thread="${esc(d.thread_id)}" data-raw-turn="${esc(t.turn_id)}">查看原文</button></span>` +
-        `<span class="review-ref" data-raw-slot="${esc(t.turn_id)}"></span></div>`).join('');
+        `<span><button class="chip" data-raw-thread="${esc(d.thread_id)}" data-raw-turn="${esc(t.turn_id)}">重新加载正文</button></span>` +
+        `<span class="review-ref" data-raw-slot="${esc(t.turn_id)}">加载中...</span></div>`).join('');
     return html;
   }
   html += (turns ? `<div class="review-item"><span class="mono tmeta">Turn 对齐</span><span>${turns}</span><span></span></div>` : '') +
@@ -396,10 +422,29 @@ async function loadRawPrompt(tid, turn) {
       if (!r.ok) throw new Error('unavailable');
       return r.json();
     });
-    const text = (d.prompts || []).map(p => esc(p.body)).join('\n\n');
+    const text = (d.prompts || []).map(p => '[' + (p.role === 'assistant' ? 'Codex' : '用户') + ']\\n' + esc(p.body)).join('\\n\\n');
     if (slot) slot.innerHTML = `<pre class="mono" style="white-space:pre-wrap;margin:4px 0">${text}</pre>`;
   } catch {
     if (slot) slot.textContent = '原文不可用';
+  }
+}
+async function loadRawPrompts(tid, turns) {
+  for (const t of (turns || [])) {
+    if (!t.turn_id) continue;
+    const slot = document.querySelector(`[data-raw-slot="${t.turn_id}"]`);
+    if (!slot) continue;
+    try {
+      const d = await fetch(`/api/task/${tid}/prompt/${t.turn_id}`).then(r => {
+        if (!r.ok) throw new Error('unavailable');
+        return r.json();
+      });
+      const text = (d.prompts || []).map(p =>
+        `<div class="prompt-message"><b>${p.role === 'assistant' ? 'Codex' : '用户'}</b><pre class="mono">${esc(p.body || '')}</pre></div>`
+      ).join('');
+      slot.innerHTML = text || '该 Turn 没有正文';
+    } catch {
+      slot.textContent = '正文暂不可用';
+    }
   }
 }
 async function loadIntent(tid) {
@@ -414,11 +459,14 @@ async function toggleTask(tid) {
   openTask = openTask === tid ? '' : tid;
   renderTasks(lastTasks);
   if (openTask) {
-    loadIntent(tid);
+    if (!taskCache.has(tid)) loadIntent(tid);
     if (!taskCache.has(tid)) {
-      try { taskCache.set(tid, await fetch('/api/task/' + tid).then(r => r.json())); }
+      try { taskCache.set(tid, await fetch('/api/session/' + tid + '/review').then(r => r.json())); }
       catch { taskCache.set(tid, {activities: [], turns: [], diagnostics_summary: {total: 0}, thread_id: tid}); }
       renderTasks(lastTasks);
+      const review = taskCache.get(tid);
+      if (review && review.prompt_summary && review.prompt_summary.raw_available)
+        loadRawPrompts(tid, review.prompt_summary.turns);
     }
   }
 }
@@ -802,6 +850,36 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             self._json(data)
             return
+        if url.path.startswith("/api/session/") and url.path.endswith("/review"):
+            ref = url.path[len("/api/session/"):-len("/review")].strip("/")
+            with srv.lock:
+                data = session_review(srv.store, ref)
+            if data is None:
+                self._send(404, b"not found", "text/plain")
+                return
+            tid = data["thread_id"]
+            mode = getattr(srv.cfg, "recording_prompt", "disabled")
+            if mode == "disabled":
+                prompt_summary = {"thread_id": tid, "mode": mode, "recorded": False,
+                                  "reason": "recording.prompt=disabled"}
+            elif mode == "raw_local":
+                from .prompts import open_raw_store
+                raw = open_raw_store(srv.cfg)
+                try:
+                    prompt_summary = raw.summary_for_thread(tid) if raw is not None else {}
+                    prompt_summary.update({"thread_id": tid, "mode": mode,
+                                           "recorded": bool(prompt_summary.get("message_count")),
+                                           "raw_available": bool(prompt_summary.get("message_count"))})
+                finally:
+                    if raw is not None:
+                        raw.close()
+            else:
+                prompt_summary = srv.store.prompt_summary(tid)
+                prompt_summary.update({"thread_id": tid, "mode": mode,
+                                       "recorded": bool(prompt_summary.get("message_count"))})
+            data["prompt_summary"] = prompt_summary
+            self._json(data)
+            return
         if url.path.startswith("/api/task/"):
             # /api/task/<id>/graph、/api/task/<id>/prompt-summary、
             # /api/task/<id>/prompt/<turn_id> 或 /api/task/<id>
@@ -831,12 +909,16 @@ class _Handler(BaseHTTPRequestHandler):
                 data["recorded"] = data["message_count"] > 0
                 if not data["recorded"]:
                     data["reason"] = "该会话没有可确认的用户消息事件"
-                elif mode == "raw_local":
+                if mode == "raw_local":
                     # raw_local：默认只显示“存在本地原文”标识（§1.3）
                     from .prompts import open_raw_store
                     raw = open_raw_store(srv.cfg)
                     try:
                         data["raw_available"] = bool(raw and raw.has_thread(tid))
+                        if data["raw_available"] and raw is not None and not data.get("recorded"):
+                            raw_summary = raw.summary_for_thread(tid)
+                            data.update(raw_summary)
+                            data["recorded"] = True
                     finally:
                         if raw is not None:
                             raw.close()
@@ -867,7 +949,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "turn_id": turn,
                     "prompts": [
                         {
-                            "id": r["id"], "timestamp": r["timestamp"],
+                            "id": r["id"], "role": r["role"] or "user", "timestamp": r["timestamp"],
                             "prompt_hash": r["prompt_hash"], "body": r["body"],
                         }
                         for r in rows
@@ -1054,7 +1136,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def serve_forever(store, cfg, *, port: int = DEFAULT_PORT, interval: float = 2.0,
-                  source: str = "all", source_dir=None) -> int:
+                  source: str = "all", source_dir=None, open_browser: bool = True,
+                  browser_opener=None) -> int:
     """前台 HTTP 服务 + 内嵌 watch ticker；Ctrl-C 干净退出返回 0。"""
     lock = threading.Lock()
     engine = WatchEngine(
@@ -1065,7 +1148,7 @@ def serve_forever(store, cfg, *, port: int = DEFAULT_PORT, interval: float = 2.0
     bind_error = None
     # A previous local observer process is common during development. Pick the
     # next free loopback port instead of failing before the UI can start.
-    for candidate in range(port, min(port + 21, 65536)):
+    for candidate in range(port, 65536):
         try:
             httpd = _Server(("127.0.0.1", candidate), _Handler,
                             store=store, engine=engine, lock=lock, cfg=cfg)
@@ -1074,7 +1157,7 @@ def serve_forever(store, cfg, *, port: int = DEFAULT_PORT, interval: float = 2.0
         except OSError as exc:
             bind_error = exc
     else:
-        raise bind_error or OSError(f"无法绑定 127.0.0.1:{requested_port}")
+        raise bind_error or OSError(f"无法绑定 127.0.0.1:{requested_port} 至 65535")
     if port != requested_port:
         print(f"端口 {requested_port} 已占用，自动切换到 {port}", flush=True)
     stop = threading.Event()
@@ -1091,7 +1174,15 @@ def serve_forever(store, cfg, *, port: int = DEFAULT_PORT, interval: float = 2.0
 
     t = threading.Thread(target=_ticker, name="watch-ticker", daemon=True)
     t.start()
-    print(f"codex-observer serve  http://127.0.0.1:{port}  (Ctrl-C 退出)", flush=True)
+    url = f"http://127.0.0.1:{port}"
+    print(f"codex-observer serve  {url}  (Ctrl-C 退出)", flush=True)
+    if open_browser and not os.environ.get("CODEX_OBSERVER_NO_BROWSER"):
+        opener = browser_opener or webbrowser.open
+        try:
+            if not opener(url):
+                print("warning: 无法自动打开浏览器，请手动访问 " + url, flush=True)
+        except Exception as exc:
+            print(f"warning: 自动打开浏览器失败（{exc}），请手动访问 {url}", flush=True)
     try:
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
@@ -1100,6 +1191,7 @@ def serve_forever(store, cfg, *, port: int = DEFAULT_PORT, interval: float = 2.0
         stop.set()
         t.join(timeout=2)
         httpd.server_close()
+        store.close()
         print(
             f"serve 结束: {engine.ticks} ticks, {engine.scans} scans, "
             f"诊断 +{engine.diag_inserted}",

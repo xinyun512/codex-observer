@@ -7,11 +7,35 @@
 from __future__ import annotations
 
 import os
+import re
+import sys
 import tomllib
 from dataclasses import dataclass, field
 
-DEFAULT_CONFIG_PATH = "~/.config/codex-observer/config.toml"
-DEFAULT_DATABASE = "~/.local/share/codex-observer/observer.sqlite"
+def _platform_defaults() -> tuple[str, str]:
+    """Return user config/data locations without introducing platform deps."""
+    if sys.platform == "win32":
+        config_root = os.environ.get("APPDATA") or os.path.expanduser("~\\AppData\\Roaming")
+        data_root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        return (
+            os.path.join(config_root, "codex-observer", "config.toml"),
+            os.path.join(data_root, "codex-observer", "observer.sqlite"),
+        )
+    if sys.platform == "darwin":
+        home = os.path.expanduser("~")
+        return (
+            os.path.join(home, "Library", "Application Support", "codex-observer", "config.toml"),
+            os.path.join(home, "Library", "Application Support", "codex-observer", "observer.sqlite"),
+        )
+    config_root = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    data_root = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+    return (
+        os.path.join(config_root, "codex-observer", "config.toml"),
+        os.path.join(data_root, "codex-observer", "observer.sqlite"),
+    )
+
+
+DEFAULT_CONFIG_PATH, DEFAULT_DATABASE = _platform_defaults()
 DEFAULT_SOURCE = "~/.codex/archived_sessions"
 FALLBACK_SOURCE = "~/.codex/sqlite/archived_sessions"
 DEFAULT_LOGS_DB = "~/.codex/logs_2.sqlite"
@@ -22,7 +46,19 @@ class ConfigError(Exception):
 
 
 def _expand(path: str) -> str:
-    return os.path.abspath(os.path.expanduser(path))
+    # TOML paths should use forward slashes on Windows; accepting either form
+    # here keeps explicit paths portable after parsing.
+    return os.path.abspath(os.path.normpath(os.path.expandvars(os.path.expanduser(path))))
+
+
+def _toml_path_compat(text: str) -> str:
+    """Normalize common Windows path literals before TOML escape handling."""
+    path_keys = r"database|archived_sessions|fallback_sessions|logs_db|skills|plugins|browser_events"
+    value_pattern = re.compile(rf"(^\s*(?:{path_keys})\s*=.*$)", re.MULTILINE)
+    text = value_pattern.sub(lambda m: m.group(1).replace("\\", "/"), text)
+    # Project mappings use the Windows path as a quoted TOML key.
+    key_pattern = re.compile(r'(^\s*"[^"]*\\[^"]*"\s*=.*$)', re.MULTILINE)
+    return key_pattern.sub(lambda m: m.group(1).replace("\\", "/"), text)
 
 
 @dataclass
@@ -67,7 +103,13 @@ def load_config(path: str | None = None) -> Config:
         return cfg
     try:
         with open(cfg_path, "rb") as fh:
-            data = tomllib.load(fh)
+            raw = fh.read()
+        source_text = _toml_path_compat(raw.decode("utf-8"))
+        try:
+            data = tomllib.loads(source_text)
+        except tomllib.TOMLDecodeError:
+            # Preserve the original parser error for non-path TOML mistakes.
+            data = tomllib.loads(raw.decode("utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"配置文件损坏: {cfg_path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -125,15 +167,15 @@ def load_config(path: str | None = None) -> Config:
     if "skills" in sources:
         if not isinstance(sources["skills"], list):
             raise ConfigError(f"配置文件损坏: {cfg_path}: sources.skills 必须是列表")
-        cfg.sources_skills = [str(p) for p in sources["skills"]]
+        cfg.sources_skills = [_expand(str(p)) for p in sources["skills"]]
     if "plugins" in sources:
         if not isinstance(sources["plugins"], list):
             raise ConfigError(f"配置文件损坏: {cfg_path}: sources.plugins 必须是列表")
-        cfg.sources_plugins = [str(p) for p in sources["plugins"]]
+        cfg.sources_plugins = [_expand(str(p)) for p in sources["plugins"]]
     if "browser_events" in sources:
         if not isinstance(sources["browser_events"], list):
             raise ConfigError(f"配置文件损坏: {cfg_path}: sources.browser_events 必须是列表")
-        cfg.sources_browser_events = [str(p) for p in sources["browser_events"]]
+        cfg.sources_browser_events = [_expand(str(p)) for p in sources["browser_events"]]
 
     projects = data.get("projects") or {}
     if not isinstance(projects, dict):

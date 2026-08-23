@@ -53,6 +53,8 @@ EXIT_OK = 0
 EXIT_FATAL = 1
 EXIT_WARN = 2
 
+_CLI_STORES: list[EventStore] = []
+
 
 def _err(msg: str) -> None:
     print(f"codex-observer: {msg}", file=sys.stderr)
@@ -61,6 +63,7 @@ def _err(msg: str) -> None:
 def _bootstrap(args, *, check_same_thread: bool = True) -> tuple[Config, EventStore]:
     cfg = load_config(getattr(args, "config", None))
     store = EventStore(cfg.database, check_same_thread=check_same_thread)
+    _CLI_STORES.append(store)
     return cfg, store
 
 
@@ -155,13 +158,18 @@ def _print_logs_stats(stats) -> None:
 
 
 def cmd_scan(args) -> int:
-    cfg, store = _bootstrap(args)
+    cfg, store = getattr(args, "_cfg", None), getattr(args, "_store", None)
+    owns_store = cfg is None or store is None
+    if owns_store:
+        cfg, store = _bootstrap(args)
     versions = store.stored_parser_versions()
     if versions and any(v != PARSER_VERSION for v in versions) and not args.full:
         _err(
             f"库内 parser_version={versions} 与当前 {PARSER_VERSION} 不一致；"
             "请使用 `scan --full` 重建（会删除全部派生数据后全量重扫）"
         )
+        if owns_store:
+            store.close()
         return EXIT_FATAL
 
     want_rollout = args.source in ("all", "rollout")
@@ -230,6 +238,8 @@ def cmd_scan(args) -> int:
             rc = EXIT_WARN
         if rollout_stats.warnings:
             rc = EXIT_WARN
+    if owns_store:
+        store.close()
     return rc
 
 
@@ -546,12 +556,20 @@ def cmd_raw_show(args) -> int:
 def cmd_watch(args) -> int:
     """PHASE-3-PLAN §3：轮询增量扫描 + 新诊断滚动；tail -f 语义不回放历史。"""
     cfg, store = _bootstrap(args)
+    scan_args = argparse.Namespace(**vars(args))
+    scan_args.full = False
+    scan_args._cfg, scan_args._store = cfg, store
+    scan_rc = cmd_scan(scan_args)
+    if scan_rc == EXIT_FATAL:
+        store.close()
+        return scan_rc
     versions = store.stored_parser_versions()
     if versions and any(v != PARSER_VERSION for v in versions):
         _err(
             f"库内 parser_version={versions} 与当前 {PARSER_VERSION} 不一致；"
             "请先 `scan --full` 重建（watch 不支持 --full）"
         )
+        store.close()
         return EXIT_FATAL
     try:
         interval = float(args.interval)
@@ -559,6 +577,7 @@ def cmd_watch(args) -> int:
             raise ValueError
     except (TypeError, ValueError):
         _err(f"--interval 需为 ≥{MIN_INTERVAL} 的秒数（got {args.interval}）")
+        store.close()
         return EXIT_FATAL
     source_dir, _ = cfg.probe_source_dirs()
     color = (
@@ -579,6 +598,7 @@ def cmd_watch(args) -> int:
     engine.run()  # KeyboardInterrupt 在引擎内捕获，干净返回
     print()
     print(render_summary(engine), flush=True)
+    store.close()
     return EXIT_OK
 
 
@@ -586,6 +606,15 @@ def cmd_serve(args) -> int:
     """Phase 4 预览版：本地 Web UI（仅 127.0.0.1），内嵌 watch 持续增量入库。"""
     # serve 多线程共享单连接：serve 的全局锁串行化一切访问，故关闭 sqlite 线程检查
     cfg, store = _bootstrap(args, check_same_thread=False)
+    # Ensure the UI never starts against stale data: perform one normal scan
+    # before creating the watch ticker.
+    scan_args = argparse.Namespace(**vars(args))
+    scan_args.full = False
+    scan_args._cfg, scan_args._store = cfg, store
+    scan_rc = cmd_scan(scan_args)
+    if scan_rc == EXIT_FATAL:
+        store.close()
+        return scan_rc
     if cfg.recording_prompt == "raw_local":
         _err("warning: recording.prompt=raw_local 已启用，prompt 原文将保存到"
              "本地隔离存储（仅当前用户可读）")
@@ -595,6 +624,7 @@ def cmd_serve(args) -> int:
             f"库内 parser_version={versions} 与当前 {PARSER_VERSION} 不一致；"
             "请先 `scan --full` 重建（serve 不支持 --full）"
         )
+        store.close()
         return EXIT_FATAL
     try:
         interval = float(args.interval)
@@ -605,14 +635,20 @@ def cmd_serve(args) -> int:
             raise ValueError
     except (TypeError, ValueError):
         _err(f"--interval 需为 ≥{MIN_INTERVAL} 的秒数、--port 需为合法端口")
+        store.close()
         return EXIT_FATAL
     source_dir, _ = cfg.probe_source_dirs()
     from .serve import serve_forever  # 延迟 import 避免循环
 
-    return serve_forever(
-        store, cfg, port=port, interval=interval,
-        source=args.source, source_dir=source_dir,
-    )
+    try:
+        return serve_forever(
+            store, cfg, port=port, interval=interval,
+            source=args.source, source_dir=source_dir,
+            open_browser=not args.no_browser,
+        )
+    except OSError:
+        store.close()
+        raise
 
 
 # ---- status ----
@@ -1530,6 +1566,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("serve", cmd_serve, help="本地 Web UI 预览（127.0.0.1，内嵌 watch 持续入库）")
     p.add_argument("--port", type=int, default=8787, help="监听端口（默认 8787，仅 127.0.0.1）")
     p.add_argument("--interval", type=float, default=2.0, help="内嵌 watch 轮询间隔秒（默认 2.0）")
+    p.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     p.add_argument(
         "--source",
         choices=["all", "rollout", "logs"],
@@ -1723,8 +1760,15 @@ def main(argv=None) -> int:
     except StoreError as exc:
         _err(str(exc))
         return EXIT_FATAL
+    except (OSError, ValueError) as exc:
+        _err(f"操作失败: {exc}")
+        return EXIT_FATAL
     except BrokenPipeError:
         return EXIT_OK
+    finally:
+        # Covers early returns and unexpected errors in short-lived commands.
+        while _CLI_STORES:
+            _CLI_STORES.pop().close()
 
 
 if __name__ == "__main__":

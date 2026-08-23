@@ -357,12 +357,15 @@ class TestRawLocalMode(V33Base):
         # 独立隔离存储持有原文，权限为用户私有
         raw_path = self._raw_path(env)
         self.assertTrue(raw_path.exists())
-        self.assertEqual(raw_path.stat().st_mode & 0o777, 0o600)
+        # POSIX exposes the 0600 mode bits; Windows enforces privacy through
+        # ACLs and does not provide a meaningful chmod mode projection.
+        if sys.platform != "win32":
+            self.assertEqual(raw_path.stat().st_mode & 0o777, 0o600)
         from codex_observer.prompts import RawPromptStore
         raw = RawPromptStore(str(raw_path))
         try:
             rows = raw.get_by_turn(THREAD, "t-0001")
-            self.assertEqual(len(rows), 1)
+            self.assertEqual(len(rows), 2)
             self.assertEqual(rows[0]["body"], SECRET)
         finally:
             raw.close()
@@ -381,7 +384,7 @@ class TestRawLocalMode(V33Base):
         code, out, _ = run_cli("prompt", "purge", "--thread", THREAD,
                                "--config", str(env.config))
         self.assertEqual(code, 0)
-        self.assertIn("deleted 1 raw prompts", out)
+        self.assertIn("deleted 2 raw prompts", out)
         from codex_observer.prompts import RawPromptStore
         raw = RawPromptStore(str(self._raw_path(env)))
         try:
@@ -407,13 +410,13 @@ class TestRawLocalMode(V33Base):
         run_cli("scan", "--config", str(env.config))
         raw = RawPromptStore(str(self._raw_path(env)))
         try:
-            self.assertEqual(raw.count(), 1)
+            self.assertEqual(raw.count(), 2)
             # 将 created_at 拨回 40 天前，30 天保留期应清理
             raw.conn.execute(
                 "UPDATE prompt_raw SET created_at='2026-07-01T00:00:00Z'"
             )
             raw.conn.commit()
-            self.assertEqual(raw.enforce_retention(30), 1)
+            self.assertEqual(raw.enforce_retention(30), 2)
             self.assertEqual(raw.count(), 0)
             # 0 = 跟随数据库生命周期，不自动清理
             raw.conn.execute(
@@ -434,7 +437,7 @@ class TestRawLocalMode(V33Base):
         run_cli("scan", "--config", str(env.config))
         code, out, _ = run_cli("data", "delete", "--before", "2026-08-20", "--config", str(env.config))
         self.assertEqual(code, 0)
-        self.assertIn("raw prompts 1", out)
+        self.assertIn("raw prompts 2", out)
         from codex_observer.prompts import RawPromptStore
         raw = RawPromptStore(str(self._raw_path(env)))
         try:
@@ -449,7 +452,7 @@ class TestRawLocalMode(V33Base):
         from codex_observer.prompts import RawPromptStore
         raw = RawPromptStore(str(self._raw_path(env)))
         try:
-            self.assertEqual(raw.count(), 1)
+            self.assertEqual(raw.count(), 2)
         finally:
             raw.close()
 
@@ -499,7 +502,7 @@ class TestRawLocalApi(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req) as response:
                     deleted = json.loads(response.read())
-                self.assertEqual(deleted["raw_deleted"], 1)
+                self.assertEqual(deleted["raw_deleted"], 2)
                 try:
                     get(f"/api/task/{THREAD}/prompt/t-0001")
                     self.fail("expected 404 after delete")

@@ -43,7 +43,7 @@ class TestSkillManifestParsing(unittest.TestCase):
             "provider": "codex",
             "description": "代码审计技能",
         }
-        Path(manifest_path).write_text(json.dumps(data, ensure_ascii=False))
+        Path(manifest_path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         manifest = parse_skill_manifest(manifest_path)
         self.assertIsNotNone(manifest)
         self.assertEqual(manifest.name, "code-audit")
@@ -61,7 +61,7 @@ name = "code-audit"
 version = "1.2.0"
 provider = "codex"
 description = "代码审计技能"
-""")
+""", encoding="utf-8")
         manifest = parse_skill_manifest(manifest_path)
         self.assertIsNotNone(manifest)
         self.assertEqual(manifest.name, "code-audit")
@@ -70,7 +70,7 @@ description = "代码审计技能"
     def test_parse_invalid_json(self):
         """无效 JSON 返回 parse_error。"""
         manifest_path = os.path.join(self.tmpdir, "manifest.json")
-        Path(manifest_path).write_text("{invalid json")
+        Path(manifest_path).write_text("{invalid json", encoding="utf-8")
         manifest = parse_skill_manifest(manifest_path)
         self.assertIsNotNone(manifest)
         self.assertEqual(manifest.name, "<parse_error>")
@@ -79,7 +79,7 @@ description = "代码审计技能"
     def test_parse_unknown_extension(self):
         """未知扩展名返回 None。"""
         manifest_path = os.path.join(self.tmpdir, "manifest.yaml")
-        Path(manifest_path).write_text("name: test")
+        Path(manifest_path).write_text("name: test", encoding="utf-8")
         manifest = parse_skill_manifest(manifest_path)
         self.assertIsNone(manifest)
 
@@ -91,7 +91,7 @@ description = "代码审计技能"
             "name": "test-skill",
             "description": secret_description,
         }
-        Path(manifest_path).write_text(json.dumps(data))
+        Path(manifest_path).write_text(json.dumps(data), encoding="utf-8")
         manifest = parse_skill_manifest(manifest_path)
         self.assertIsNotNone(manifest)
         # 验证描述正文不存在，只有哈希
@@ -116,7 +116,7 @@ class TestSkillScanDirectory(unittest.TestCase):
         """扫描根目录有 manifest 的目录。"""
         manifest_path = os.path.join(self.tmpdir, "manifest.json")
         data = {"name": "root-skill", "version": "1.0.0"}
-        Path(manifest_path).write_text(json.dumps(data))
+        Path(manifest_path).write_text(json.dumps(data), encoding="utf-8")
         result = scan_skill_directory(self.tmpdir)
         self.assertEqual(len(result.installed), 1)
         self.assertEqual(result.installed[0].name, "root-skill")
@@ -128,7 +128,7 @@ class TestSkillScanDirectory(unittest.TestCase):
             os.makedirs(subdir)
             manifest_path = os.path.join(subdir, "manifest.json")
             data = {"name": name, "version": "1.0.0"}
-            Path(manifest_path).write_text(json.dumps(data))
+            Path(manifest_path).write_text(json.dumps(data), encoding="utf-8")
         result = scan_skill_directory(self.tmpdir)
         self.assertEqual(len(result.installed), 2)
         names = {m.name for m in result.installed}
@@ -159,7 +159,7 @@ class TestPluginManifestParsing(unittest.TestCase):
             "main": "index.js",
             "capabilities": ["read", "write"],
         }
-        Path(manifest_path).write_text(json.dumps(data, ensure_ascii=False))
+        Path(manifest_path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         manifest = parse_plugin_manifest(manifest_path)
         self.assertIsNotNone(manifest)
         self.assertEqual(manifest.name, "github-plugin")
@@ -178,7 +178,7 @@ version = "2.0.0"
 provider = "github"
 main = "index.js"
 capabilities = ["read", "write"]
-""")
+""", encoding="utf-8")
         manifest = parse_plugin_manifest(manifest_path)
         self.assertIsNotNone(manifest)
         self.assertEqual(manifest.name, "github-plugin")
@@ -207,7 +207,7 @@ class TestSkillAdapter(unittest.TestCase):
         os.makedirs(skills_dir)
         manifest_path = os.path.join(skills_dir, "manifest.json")
         data = {"name": "test-skill", "version": "1.0.0", "provider": "codex"}
-        Path(manifest_path).write_text(json.dumps(data))
+        Path(manifest_path).write_text(json.dumps(data), encoding="utf-8")
 
         store = EventStore(self.db_path)
         try:

@@ -111,6 +111,21 @@ class WatchEngine:
         self.last_tick_ok: bool | None = None
         self.last_warning: str | None = None
 
+    def close(self) -> None:
+        """Release resources opened by the polling engine."""
+        raw, self._raw_store = self._raw_store, None
+        if raw is not None:
+            raw.close()
+        store, self.store = self.store, None
+        if store is not None:
+            store.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     # ---- 探测 ----
 
     def _fingerprint(self) -> tuple:
@@ -275,6 +290,8 @@ class WatchEngine:
                 self.sleeper(self.interval)
         except KeyboardInterrupt:
             return
+        finally:
+            self.close()
 
 
 # ---- 渲染（纯函数，快照可测） ----

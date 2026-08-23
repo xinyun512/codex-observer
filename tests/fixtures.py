@@ -137,16 +137,16 @@ class Env:
         env = cls(root)
         lines = [
             'timezone = "UTC"',
-            f'database = "{env.db}"',
+            f'database = "{env.db.as_posix()}"',
             "",
             "[sources]",
-            f'archived_sessions = "{env.sessions}"',
-            f'logs_db = "{env.logs_db}"',
+            f'archived_sessions = "{env.sessions.as_posix()}"',
+            f'logs_db = "{env.logs_db.as_posix()}"',
             "",
             "[projects]",
         ]
         for path, name in (projects or {}).items():
-            lines.append(f'"{path}" = "{name}"')
+            lines.append(f'"{Path(path).as_posix()}" = "{name}"')
         env.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
         if logs:
             write_logs_db(env.logs_db, [])  # 空表：源可用但无数据
@@ -495,7 +495,7 @@ def write_skill_fixture(root: Path, skills: list[dict]) -> Path:
         skill_dir = skills_dir / skill["name"]
         skill_dir.mkdir(exist_ok=True)
         manifest_path = skill_dir / "manifest.json"
-        manifest_path.write_text(json.dumps(skill, ensure_ascii=False, indent=2))
+        manifest_path.write_text(json.dumps(skill, ensure_ascii=False, indent=2), encoding="utf-8")
     return skills_dir
 
 
@@ -507,7 +507,7 @@ def write_plugin_fixture(root: Path, plugins: list[dict]) -> Path:
         plugin_dir = plugins_dir / plugin["name"]
         plugin_dir.mkdir(exist_ok=True)
         manifest_path = plugin_dir / "manifest.json"
-        manifest_path.write_text(json.dumps(plugin, ensure_ascii=False, indent=2))
+        manifest_path.write_text(json.dumps(plugin, ensure_ascii=False, indent=2), encoding="utf-8")
     return plugins_dir
 
 

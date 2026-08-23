@@ -30,7 +30,7 @@
 - **重试/失败诊断**：只读接入 `logs_2.sqlite`，证据分 direct/inferred/unlinked 三级；`thread trace` 合并事件与诊断时间线，`quality report` 给出数据质量画像
 - **输出友好**：终端表格、JSON（带 meta 包裹）、Markdown、CSV；任一事件可用 `raw_ref` 回溯到 `文件名:行号`
 - **零第三方依赖**，Python ≥ 3.11，断网可完整运行
-- **隐私优先**：提示词、代码、工具入参/出参等内容黑名单字段绝不落库；数据库与游标快照均不含绝对路径；全程本地，无网络请求
+- **隐私优先**：默认不保存正文；显式启用 `recording.prompt = "raw_local"` 后，用户与 Codex 消息正文只写入本地隔离 `prompts.sqlite`，不进入主库、搜索、导出或网络
 
 ### 安装
 
@@ -55,6 +55,8 @@ codex-observer mcp stats --today     # MCP server/tool 统计（成功率/错误
 codex-observer thread show <id>      # 会话时间线（支持 id 前缀）
 codex-observer events list --failed  # 只看失败事件
 ```
+
+Windows 普通用户可双击仓库中的 `start.bat`，macOS 可双击 `start.command`；命令行参数会原样传递（例如 `start.bat --port 9000`）。`serve` 启动时先做一次增量扫描，再启动 watch；默认自动打开浏览器，测试或无桌面环境可使用 `--no-browser`。
 
 报告示例：
 
@@ -102,7 +104,7 @@ apply_patch  custom    12         0         100.0%      98ms   371ms
 
 ### 配置
 
-默认读取 `~/.config/codex-observer/config.toml`（可用 `--config` 覆盖），见 [examples/config.toml](examples/config.toml)：
+默认读取平台用户配置目录（Linux: `~/.config`，macOS: `~/Library/Application Support`，Windows: `%APPDATA%`），数据库位于对应用户数据目录（Linux: `~/.local/share`，macOS/Windows: `Application Support`/`%LOCALAPPDATA%`）。可用 `--config` 覆盖，见 [examples/config.toml](examples/config.toml)。TOML 路径建议使用 `/`，Windows 反斜杠路径也会被兼容规范化：
 
 ```toml
 timezone = "Asia/Shanghai"
@@ -125,7 +127,7 @@ level = "metadata"  # metadata（默认）或 sanitized
 这是本工具的核心设计约束，详见 [docs/PRIVACY.md](docs/PRIVACY.md)：
 
 - 只读 Codex 日志；绝不写 `~/.codex` 的任何文件
-- 内容黑名单字段（`arguments`/`input`/`output`/`content`/`message` 等）绝不入库
+- 默认模式不保存内容黑名单字段（`arguments`/`input`/`output`/`content`/`message` 等）；`raw_local` 例外只将用户与 Codex 消息写入隔离本地库
 - 不保存绝对项目路径（包括增量游标快照）；MCP 失败只记录 `Err` 的类型签名（如 `Err:timeout`）
 - 无网络请求，无遥测；`data purge --yes` 可彻底清空 observer 数据
 
@@ -183,7 +185,7 @@ It answers **what was called, when, whether it failed, which project it belongs 
 - **Retry/failure diagnostics**: read-only intake of `logs_2.sqlite` with evidence graded direct/inferred/unlinked; `thread trace` merges events and diagnostics into one timeline; `quality report` profiles data quality
 - **Friendly output**: terminal tables, JSON (meta-wrapped), Markdown, CSV; every event traceable via `raw_ref` (`file:line`)
 - **Zero third-party dependencies**, Python ≥ 3.11, fully offline
-- **Privacy-first**: prompt/code/tool payload fields are never persisted; no absolute paths anywhere (including scan cursor snapshots); local only, no network calls
+- **Privacy-first**:正文 is disabled by default; opt-in `raw_local` stores only user/Codex message bodies in a private local sidecar, never in the main database, search, export, or network
 
 ### Install
 

@@ -227,7 +227,12 @@ class EventStore:
             self.conn.commit()
 
     def close(self) -> None:
-        self.conn.close()
+        # Defensive cleanup may converge on the same store more than once.
+        # Idempotence prevents cleanup from masking the original result and
+        # releases SQLite handles reliably on Windows.
+        conn, self.conn = self.conn, None
+        if conn is not None:
+            conn.close()
 
     def __enter__(self) -> "EventStore":
         return self

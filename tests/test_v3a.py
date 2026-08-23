@@ -232,13 +232,13 @@ inventory = "enabled"
 skills = ["/custom/skills"]
 plugins = ["/custom/plugins"]
 browser_events = ["/custom/browser"]
-""")
+""", encoding="utf-8")
         cfg = load_config(config_path)
         self.assertEqual(cfg.recording_browser, "observed")
         self.assertEqual(cfg.recording_inventory, "enabled")
-        self.assertEqual(cfg.sources_skills, ["/custom/skills"])
-        self.assertEqual(cfg.sources_plugins, ["/custom/plugins"])
-        self.assertEqual(cfg.sources_browser_events, ["/custom/browser"])
+        self.assertEqual(cfg.sources_skills, [os.path.abspath("/custom/skills")])
+        self.assertEqual(cfg.sources_plugins, [os.path.abspath("/custom/plugins")])
+        self.assertEqual(cfg.sources_browser_events, [os.path.abspath("/custom/browser")])
 
     def test_invalid_browser_value(self):
         """无效的 browser 值抛出 ConfigError。"""
@@ -247,7 +247,7 @@ browser_events = ["/custom/browser"]
         Path(config_path).write_text("""
 [recording]
 browser = "invalid"
-""")
+""", encoding="utf-8")
         with self.assertRaises(ConfigError):
             load_config(config_path)
 
@@ -258,7 +258,7 @@ browser = "invalid"
         Path(config_path).write_text("""
 [recording]
 inventory = "invalid"
-""")
+""", encoding="utf-8")
         with self.assertRaises(ConfigError):
             load_config(config_path)
 

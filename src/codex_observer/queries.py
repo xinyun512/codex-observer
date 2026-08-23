@@ -615,6 +615,53 @@ def task_show(store: EventStore, ref: str) -> dict | None:
             }}
 
 
+def session_review(store: EventStore, ref: str) -> dict | None:
+    """Build a user-facing review from the existing task/activity facts."""
+    task = task_show(store, ref)
+    if task is None:
+        return None
+    activities = task["activities"]
+    actions = [a for a in activities if a["activity_type"] != "diagnostic"]
+    failures = [a for a in activities if a["status"] in ("failed", "timeout", "dangling")]
+    diagnostics = [a for a in activities if a["activity_type"] == "diagnostic"]
+    grouped: dict[tuple[str, str], dict] = {}
+    for item in actions:
+        key = (item["activity_type"], item["activity_name"] or "unknown")
+        row = grouped.setdefault(key, {
+            "activity_type": key[0], "activity_name": key[1],
+            "calls": 0, "failed": 0, "duration_ms": 0, "duration_samples": 0,
+        })
+        row["calls"] += 1
+        if item["status"] in ("failed", "timeout", "dangling"):
+            row["failed"] += 1
+        if item["duration_ms"] is not None:
+            row["duration_ms"] += item["duration_ms"]
+            row["duration_samples"] += 1
+    for row in grouped.values():
+        n = row.pop("duration_samples")
+        row["avg_duration_ms"] = round(row["duration_ms"] / n) if n else None
+    status = task["status"]
+    if status == "completed" and not failures and not diagnostics:
+        conclusion = "任务已完成，当前没有可确认的异常。"
+    elif status == "completed":
+        conclusion = "任务已完成，但执行过程中出现失败、重试或诊断事件。"
+    elif status == "failed":
+        conclusion = "任务以失败状态结束，请从失败前的最后动作开始复盘。"
+    elif status == "possible_stuck":
+        conclusion = "任务可能卡住，最后回合或工具调用没有确认结束。"
+    elif status == "running":
+        conclusion = "任务仍在执行中，复盘结果会随扫描更新。"
+    else:
+        conclusion = "任务状态暂时无法确认。"
+    return {**task, "review": {
+        "conclusion": conclusion,
+        "action_count": len(actions), "failure_count": len(failures),
+        "diagnostic_count": len(diagnostics),
+        "tool_summary": sorted(grouped.values(), key=lambda r: (-r["calls"], r["activity_name"])),
+        "failure_chain": failures + diagnostics,
+    }}
+
+
 def capability_stats(store: EventStore, *, since: str | None = None, until: str | None = None) -> list[dict]:
     """按可确认 Activity 聚合；当前没有 Skill/Plugin 直接证据时不造数据。"""
     tasks = task_list(store, since=since, until=until, limit=100000, sort="recent")["rows"]

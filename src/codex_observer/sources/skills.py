@@ -104,8 +104,8 @@ def _parse_manifest_json(path: str) -> SkillManifest | None:
 def _parse_manifest_toml(path: str) -> SkillManifest | None:
     """解析 skill.toml。"""
     try:
-        with open(path, "rb") as fh:
-            data = tomllib.load(fh)
+        with open(path, "r", encoding="utf-8") as fh:
+            data = tomllib.loads(fh.read())
     except (OSError, tomllib.TOMLDecodeError) as exc:
         return SkillManifest(
             name="<parse_error>",

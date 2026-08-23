@@ -347,9 +347,18 @@ class RolloutScanner:
                 and self.prompt_mode != "disabled"
                 and payload.get("role") == "user"
             ):
-                # 非 user_message 形态的疑似用户输入：不猜测落库，仅兼容性告警
-                self._error(name, line_no, identity,
-                            "user-role message not in canonical form, skipped", kind="warning")
+                if self.prompt_mode == "raw_local":
+                    self._handle_conversation_message(rec, payload, name, line_no, identity, st, "user")
+                else:
+                    # digest 仍只接受 canonical user_message，避免读取正文。
+                    self._error(name, line_no, identity,
+                                "user-role message not in canonical form, skipped", kind="warning")
+            elif (
+                ptype == "message"
+                and self.prompt_mode == "raw_local"
+                and payload.get("role") == "assistant"
+            ):
+                self._handle_assistant_message(rec, payload, name, line_no, identity, st)
             return
         if ptype == _USER_MESSAGE_PAYLOAD:
             self._handle_user_message(rec, payload, name, line_no, identity, st)
@@ -515,6 +524,68 @@ class RolloutScanner:
         if self.raw_store is not None:
             # raw_local：原文只进隔离存储；不落 events/诊断/日志/终端（§6）
             self.raw_store.insert(fact, text)
+
+    def _handle_assistant_message(self, rec, payload, name, line_no, identity, st: _FileState) -> None:
+        """raw_local 下保存助手回复正文到隔离库，不写入主库。"""
+        content = payload.get("content")
+        parts: list[str] = []
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+        text = "\n".join(parts)
+        if not text or self.raw_store is None:
+            return
+        from ..prompts import digest_prompt
+        digest = digest_prompt(text)
+        ts_iso, ts_conf = self._record_ts(rec)
+        fact = {
+            "id": uuid.uuid4().hex,
+            "dedupe_key": hashlib.sha256(
+                f"assistant|rollout|{identity}|{line_no}".encode("utf-8")
+            ).hexdigest(),
+            "thread_id": st.thread_id, "turn_id": st.current_turn, "role": "assistant",
+            "timestamp": ts_iso, "prompt_hash": digest["prompt_hash"],
+            "char_count": digest["char_count"], "token_estimate": digest["token_estimate"],
+            "structure_json": json.dumps(digest["structure"], ensure_ascii=False),
+            "source": "rollout", "raw_file": name, "raw_line": line_no,
+            "file_identity": identity, "evidence_level": "direct",
+            "timestamp_confidence": ts_conf, "parser_version": PARSER_VERSION,
+        }
+        self.raw_store.insert(fact, text)
+
+    def _handle_conversation_message(self, rec, payload, name, line_no, identity, st: _FileState, role: str) -> None:
+        """Save a user/assistant message body in raw_local storage only."""
+        content = payload.get("content")
+        parts: list[str] = []
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+        text = "\n".join(parts)
+        if not text or self.raw_store is None:
+            return
+        from ..prompts import digest_prompt
+        digest = digest_prompt(text)
+        ts_iso, ts_conf = self._record_ts(rec)
+        fact = {
+            "id": uuid.uuid4().hex,
+            "dedupe_key": hashlib.sha256(
+                f"{role}|rollout|{identity}|{line_no}".encode("utf-8")
+            ).hexdigest(),
+            "thread_id": st.thread_id, "turn_id": st.current_turn, "role": role,
+            "timestamp": ts_iso, "prompt_hash": digest["prompt_hash"],
+            "char_count": digest["char_count"], "token_estimate": digest["token_estimate"],
+            "structure_json": json.dumps(digest["structure"], ensure_ascii=False),
+            "source": "rollout", "raw_file": name, "raw_line": line_no,
+            "file_identity": identity, "evidence_level": "direct",
+            "timestamp_confidence": ts_conf, "parser_version": PARSER_VERSION,
+        }
+        self.raw_store.insert(fact, text)
 
     @staticmethod
     def _mcp_result(result: object) -> tuple[str, str | None]:

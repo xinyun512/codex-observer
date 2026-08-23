@@ -1,8 +1,15 @@
 # Copy to ~/.config/codex-observer/config.toml
 
 timezone = "Asia/Shanghai"
-database = "~/.local/share/codex-observer/observer.sqlite"
+# Windows/macOS users can keep this portable with forward slashes, e.g.
+# database = "C:/Users/me/AppData/Local/codex-observer/observer.sqlite"
 retention_days = 180
+
+[recording]
+# Save user and Codex message bodies in a local prompts.sqlite sidecar.
+# Use "digest" for metadata-only prompt facts or "disabled" to save nothing.
+prompt = "raw_local"
+prompt_retention_days = 0
 
 [sources]
 archived_sessions = "~/.codex/archived_sessions"

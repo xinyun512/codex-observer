@@ -91,8 +91,8 @@ def _parse_manifest_json(path: str) -> PluginManifest | None:
 def _parse_manifest_toml(path: str) -> PluginManifest | None:
     """解析 plugin.toml。"""
     try:
-        with open(path, "rb") as fh:
-            data = tomllib.load(fh)
+        with open(path, "r", encoding="utf-8") as fh:
+            data = tomllib.loads(fh.read())
     except (OSError, tomllib.TOMLDecodeError) as exc:
         return PluginManifest(
             name="<parse_error>",

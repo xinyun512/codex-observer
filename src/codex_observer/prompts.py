@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS prompt_raw (
   dedupe_key TEXT NOT NULL UNIQUE,  -- source+file_identity+raw_line（与 prompt_facts 对齐幂等）
   thread_id TEXT,
   turn_id TEXT,
+  role TEXT NOT NULL DEFAULT 'user',
   timestamp TEXT,
   prompt_hash TEXT NOT NULL,        -- 与 prompt_facts 对齐，便于核对
   body TEXT NOT NULL,               -- 原文，仅此表持有
@@ -107,6 +108,9 @@ class RawPromptStore:
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_RAW_SCHEMA)
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(prompt_raw)")}
+        if "role" not in columns:
+            self.conn.execute("ALTER TABLE prompt_raw ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
         os.chmod(path, 0o600)  # 用户私有（§6）
 
     def close(self) -> None:
@@ -123,11 +127,12 @@ class RawPromptStore:
         now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO prompt_raw"
-            "(id, dedupe_key, thread_id, turn_id, timestamp, prompt_hash, body,"
+            "(id, dedupe_key, thread_id, turn_id, role, timestamp, prompt_hash, body,"
             " source, raw_file, raw_line, file_identity, created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 uuid.uuid4().hex, fact["dedupe_key"], fact["thread_id"], fact["turn_id"],
+                fact.get("role", "user"),
                 fact["timestamp"], fact["prompt_hash"], body, fact["source"],
                 fact["raw_file"], fact["raw_line"], fact["file_identity"], now,
             ),
@@ -138,7 +143,7 @@ class RawPromptStore:
     def get_by_turn(self, thread_id: str, turn_id: str) -> list[sqlite3.Row]:
         """按会话+Turn 精确取原文（§5：不允许模糊搜索/批量导出/跨项目查询）。"""
         return self.conn.execute(
-            "SELECT id, thread_id, turn_id, timestamp, prompt_hash, body, raw_file, raw_line"
+            "SELECT id, thread_id, turn_id, role, timestamp, prompt_hash, body, raw_file, raw_line"
             " FROM prompt_raw WHERE thread_id=? AND turn_id=? ORDER BY timestamp, id",
             (thread_id, turn_id),
         ).fetchall()
@@ -148,6 +153,27 @@ class RawPromptStore:
             "SELECT 1 FROM prompt_raw WHERE thread_id=? LIMIT 1", (thread_id,)
         ).fetchone()
         return row is not None
+
+    def summary_for_thread(self, thread_id: str) -> dict:
+        """Return body-free conversation facts for a raw_local session."""
+        rows = self.conn.execute(
+            "SELECT turn_id, COUNT(*) AS count, MIN(timestamp) AS first_at, "
+            "MAX(timestamp) AS last_at, SUM(LENGTH(body)) AS char_total "
+            "FROM prompt_raw WHERE thread_id=? GROUP BY turn_id ORDER BY first_at, turn_id",
+            (thread_id,),
+        ).fetchall()
+        return {
+            "message_count": sum(r["count"] for r in rows),
+            "char_total": sum(r["char_total"] or 0 for r in rows),
+            "token_estimate_total": 0,
+            "first_at": rows[0]["first_at"] if rows else None,
+            "last_at": rows[-1]["last_at"] if rows else None,
+            "turns": [
+                {"turn_id": r["turn_id"], "count": r["count"],
+                 "first_at": r["first_at"], "last_at": r["last_at"]}
+                for r in rows if r["turn_id"]
+            ],
+        }
 
     def count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM prompt_raw").fetchone()[0]
